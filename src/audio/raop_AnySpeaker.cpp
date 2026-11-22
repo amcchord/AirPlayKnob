@@ -1,9 +1,11 @@
 #include "raop_AnySpeaker.h"
 #include "plist_bin.h"
+#include "log_ring.h"
 #include "crypto/curve25519_donna.h"
 #include <Arduino.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
+#include <netinet/tcp.h>
 #include <esp_timer.h>
 #include <esp_random.h>
 #include <esp_heap_caps.h>
@@ -115,7 +117,7 @@ static int encode_pcm_to_alac_raw(const int16_t *stereo_pcm, int frames, uint8_t
 static void sha512_mpi_update(mbedtls_sha512_context *ctx, const mbedtls_mpi *n) {
     size_t len = mbedtls_mpi_size(n);
     if (len == 0) return;
-    uint8_t *buf = (uint8_t *)malloc(len);
+    uint8_t *buf = (uint8_t *)raop_alloc(len);
     if (!buf) return;
     mbedtls_mpi_write_binary(n, buf, len);
     mbedtls_sha512_update(ctx, buf, len);
@@ -124,14 +126,17 @@ static void sha512_mpi_update(mbedtls_sha512_context *ctx, const mbedtls_mpi *n)
 
 static void sha512_mpi_hash(const mbedtls_mpi *n, uint8_t out64[64]) {
     size_t len = mbedtls_mpi_size(n);
-    uint8_t *buf = (uint8_t *)malloc(len ? len : 1);
+    uint8_t *buf = (uint8_t *)raop_alloc(len ? len : 1);
+    if (!buf) return;
     if (len) mbedtls_mpi_write_binary(n, buf, len);
     mbedtls_sha512(buf, len, out64, 0);
     free(buf);
 }
 
 static void srp_h_nn_pad(mbedtls_mpi *out, const mbedtls_mpi *n1, const mbedtls_mpi *n2, size_t pad_len) {
-    uint8_t *bin = (uint8_t *)calloc(2 * pad_len, 1);
+    uint8_t *bin = (uint8_t *)raop_alloc(2 * pad_len);
+    if (!bin) return;
+    memset(bin, 0, 2 * pad_len);
     size_t l1 = mbedtls_mpi_size(n1);
     size_t l2 = mbedtls_mpi_size(n2);
     if (l1 <= pad_len && l1 > 0) mbedtls_mpi_write_binary(n1, bin + (pad_len - l1), l1);
@@ -345,9 +350,22 @@ RaopClient::RaopClient()
       m_last_sync_us(0),
       m_last_keepalive_us(0),
       m_last_pkt_us(0),
+      m_last_rtsp_rx_us(0),
+      m_last_rtsp_poll_us(0),
+      m_audio_nonce(0),
       m_pkts_sent(0),
       m_ntp_replies(0),
+      m_ntp_errors(0),
       m_retransmits(0),
+      m_feedback_ok(0),
+      m_feedback_err(0),
+      m_sync_sent(0),
+      m_resync_count(0),
+      m_head_lag_ms(0),
+      m_nack_requests(0),
+      m_nack_repeats(0),
+      m_expired_repairs(0),
+      m_retx_seq(0),
       m_timing_running(false),
       m_timing_alive(true),
       m_timing_busy(false),
@@ -358,6 +376,7 @@ RaopClient::RaopClient()
       m_alac_buf(NULL),
       m_rtp_pkt(NULL) {
     memset(m_session, 0, sizeof(m_session));
+    m_last_disconnect_reason[0] = '\0';
     m_backlog  = (BacklogSlot *)heap_caps_calloc(BACKLOG_SIZE, sizeof(BacklogSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     m_alac_buf = (uint8_t *)heap_caps_calloc(1424, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     m_rtp_pkt  = (uint8_t *)heap_caps_calloc(1484, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -403,6 +422,32 @@ static int bind_udp_ephemeral(uint16_t *port_out) {
     return s;
 }
 
+void RaopClient::configureRtspSocket(int sock, bool streaming_mode) {
+    if (sock < 0) return;
+    int yes = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+    int tos = 0xA0;
+    setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+    struct timeval rcv_tv = {.tv_sec = 5, .tv_usec = 0};
+    struct timeval snd_tv = streaming_mode
+        ? (struct timeval){.tv_sec = 0, .tv_usec = 150000}
+        : (struct timeval){.tv_sec = 5, .tv_usec = 0};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+}
+
+void RaopClient::markDisconnected(const char *reason) {
+    if (reason && reason[0]) {
+        strncpy(m_last_disconnect_reason, reason, sizeof(m_last_disconnect_reason) - 1);
+        m_last_disconnect_reason[sizeof(m_last_disconnect_reason) - 1] = '\0';
+    }
+    if (m_connected) {
+        AK_LOG("[RAOP] Disconnected: %s\n", m_last_disconnect_reason[0] ? m_last_disconnect_reason : "unknown");
+        m_connected = false;
+    }
+}
+
 bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
     disconnect();
     m_speaker = spk;
@@ -413,7 +458,21 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
     m_rtsp_encrypted = false;
     m_pkts_sent = 0;
     m_ntp_replies = 0;
+    m_ntp_errors = 0;
     m_retransmits = 0;
+    m_feedback_ok = 0;
+    m_feedback_err = 0;
+    m_sync_sent = 0;
+    m_resync_count = 0;
+    m_head_lag_ms = 0;
+    m_nack_requests = 0;
+    m_nack_repeats = 0;
+    m_expired_repairs = 0;
+    m_retx_seq = 0;
+    m_audio_nonce = 0;
+    m_last_rtsp_rx_us = 0;
+    m_last_rtsp_poll_us = 0;
+    m_last_disconnect_reason[0] = '\0';
     m_audio_tx = {}; m_repair_tx = {};
     m_pending_repairs = 0; m_repair_cursor = 0;
     m_last_repair_us = 0; m_last_reject_us = 0;
@@ -427,7 +486,7 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
     if (m_peer_ip_addr == INADDR_NONE || m_peer_ip_addr == 0) {
         struct hostent *he = gethostbyname(spk.host);
         if (!he || !he->h_addr_list[0]) {
-            Serial.printf("[RAOP] Failed to resolve host %s\n", spk.host);
+            AK_LOG("[RAOP] Failed to resolve host %s\n", spk.host);
             return false;
         }
         memcpy(&m_peer_ip_addr, he->h_addr_list[0], 4);
@@ -436,20 +495,18 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
     m_rtsp_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_rtsp_sock < 0) return false;
 
-    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
-    setsockopt(m_rtsp_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(m_rtsp_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    configureRtspSocket(m_rtsp_sock, false);
 
     struct sockaddr_in peer_in = {};
     peer_in.sin_family = AF_INET;
     peer_in.sin_addr.s_addr = m_peer_ip_addr;
     peer_in.sin_port = htons(m_rtsp_port);
 
-    Serial.printf("[RAOP] Connecting RTSP to %s (%s:%u) am=%s et=%s\n",
-                  spk.name, inet_ntoa(peer_in.sin_addr), m_rtsp_port, spk.am, spk.et);
+    AK_LOG("[RAOP] Connecting RTSP to %s (%s:%u) am=%s et=%s\n",
+           spk.name, inet_ntoa(peer_in.sin_addr), m_rtsp_port, spk.am, spk.et);
 
     if (::connect(m_rtsp_sock, (struct sockaddr *)&peer_in, sizeof(peer_in)) < 0) {
-        Serial.printf("[RAOP] TCP connect failed to %s:%u\n", spk.ip, m_rtsp_port);
+        AK_LOG("[RAOP] TCP connect failed to %s:%u (errno=%d)\n", spk.ip, m_rtsp_port, errno);
         close(m_rtsp_sock);
         m_rtsp_sock = -1;
         return false;
@@ -474,6 +531,7 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
 
     bool is_hard_ap2 =
         (strcasestr(spk.am, "AudioAccessory") != NULL ||
+         strcasestr(spk.am, "HomeAccessory") != NULL ||
          strcasestr(spk.am, "AppleTV") != NULL ||
          strcasestr(spk.am, "HomePod") != NULL ||
          strcasestr(spk.am, "Mac") != NULL ||
@@ -505,7 +563,7 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
     m_ctrl_sock = bind_udp_ephemeral(&m_local_ctrl_port);
     m_audio_sock = bind_udp_ephemeral(&m_local_audio_port);
     if (m_time_sock < 0 || m_ctrl_sock < 0 || m_audio_sock < 0) {
-        Serial.println("[RAOP] Failed to bind local UDP ports");
+        AK_LOG("[RAOP] Failed to bind local UDP ports\n");
         disconnect();
         return false;
     }
@@ -549,7 +607,7 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
 
     if (m_ap2 || manual_pin_req) {
         m_ap2 = true;
-        Serial.println("[RAOP] Using AirPlay 2 (HomeKit pairing + ChaCha20-Poly1305)");
+        AK_LOG("[RAOP] Using AirPlay 2 (HomeKit pairing + ChaCha20-Poly1305)\n");
         struct in_addr laddr = {.s_addr = m_local_ip_addr};
         snprintf(m_rtsp_url, sizeof(m_rtsp_url), "rtsp://%s/%s", inet_ntoa(laddr), m_sid);
         m_encrypt_aes = false;
@@ -571,27 +629,62 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
                 if (pin_required) {
                     paired_ok = promptAndPairWithPin();
                 } else {
-                    // 2. Try standard transient pairing ("3939"); if rejected by PIN policy, prompt for 4-digit code
+                    // 2. Try standard transient pairing ("3939") with HKP=4, then fallback to HKP=3
+                    // only when HKP=4 received an HTTP/TLV rejection (never on transient timeout status=0).
                     bool auth_rejected = false;
-                    paired_ok = doAp2PairTransient("3939", &auth_rejected);
-                    if (!paired_ok && auth_rejected) {
-                        Serial.println("[RAOP] Transient 3939 rejected by auth policy; falling back to 4-digit PIN prompt...");
-                        reconnectRtspSocket();
-                        paired_ok = promptAndPairWithPin();
+                    int hkp4_status = 0;
+                    paired_ok = doAp2PairTransient("3939", &auth_rejected, 4, &hkp4_status);
+                    if (!paired_ok) {
+                        if (ap2_after_hkp4_failure(hkp4_status, auth_rejected) == Ap2TransientFailAction::RetryLater) {
+                            AK_LOG("[RAOP] Transient HKP=4 transport/timeout failure (status=%d); retrying later without PIN fallback\n",
+                                   hkp4_status);
+                        } else {
+                            AK_LOG("[RAOP] Transient HKP=4 failed (status=%d, auth_rej=%d); retrying with HKP=3...\n",
+                                   hkp4_status, (int)auth_rejected);
+                            if (reconnectRtspSocket()) {
+                                bool auth_rejected3 = false;
+                                int hkp3_status = 0;
+                                paired_ok = doAp2PairTransient("3939", &auth_rejected3, 3, &hkp3_status);
+                                if (!paired_ok) {
+                                    switch (ap2_after_hkp3_failure(hkp4_status, auth_rejected,
+                                                                   hkp3_status, auth_rejected3)) {
+                                        case Ap2TransientFailAction::ShowAirPlayLocked:
+                                            if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                                                strncpy(g_app.pin_halted_ip, m_speaker.ip, sizeof(g_app.pin_halted_ip) - 1);
+                                                snprintf(g_app.status_text, sizeof(g_app.status_text), "AirPlay Locked (%s)", m_speaker.name);
+                                                xSemaphoreGive(g_app.mutex);
+                                            }
+                                            app_notify_pin_toast("AIRPLAY LOCKED", "Allow Anyone on Network", 0xEF4444);
+                                            break;
+                                        case Ap2TransientFailAction::PromptPin:
+                                            AK_LOG("[RAOP] Transient HKP=4/%d & HKP=3/%d rejected; falling back to 4-digit PIN prompt...\n",
+                                                   hkp4_status, hkp3_status);
+                                            reconnectRtspSocket();
+                                            paired_ok = promptAndPairWithPin();
+                                            break;
+                                        case Ap2TransientFailAction::RetryLater:
+                                        default:
+                                            AK_LOG("[RAOP] Transient HKP=3 non-auth failure (status=%d, auth_rej=%d); retrying later without PIN prompt\n",
+                                                   hkp3_status, (int)auth_rejected3);
+                                            break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         if (!paired_ok) {
-            Serial.println("[RAOP] AirPlay 2 pairing failed");
+            AK_LOG("[RAOP] AirPlay 2 pairing failed for %s\n", spk.name);
             disconnect();
             return false;
         }
 
         uint16_t event_port = 0;
         if (!doAp2SetupSession(&event_port)) {
-            Serial.println("[RAOP] AirPlay 2 session SETUP failed");
+            AK_LOG("[RAOP] AirPlay 2 session SETUP failed\n");
             disconnect();
             return false;
         }
@@ -602,10 +695,13 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
 
         // Allow Sonos & AirPlay 2 receivers to complete initial UDP NTP timing exchange
         if (m_remote_time_port > 0) {
-            for (int w = 0; w < 30 && m_ntp_replies < 2; w++) {
+            for (int w = 0; w < 80; w++) {
+                if (m_ntp_replies >= 2 && w >= 25) break;
+                if (m_ntp_replies >= 1 && w >= 50) break;
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
-            vTaskDelay(pdMS_TO_TICKS(25));
+            AK_LOG("[RAOP] Pre-stream NTP replies=%lu (timePort=%u)\n",
+                   (unsigned long)m_ntp_replies, (unsigned)m_remote_time_port);
         }
 
         // AirPlay 2 startup sequence:
@@ -615,24 +711,24 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
         bool record_ok = doRecord();
         bool stream_ok = doAp2SetupStream();
         if (!stream_ok) {
-            Serial.println("[RAOP] Retrying AirPlay 2 stream SETUP...");
+            AK_LOG("[RAOP] Retrying AirPlay 2 stream SETUP...\n");
             stream_ok = doAp2SetupStream();
         }
         if (!stream_ok) {
-            Serial.println("[RAOP] AirPlay 2 stream SETUP failed");
+            AK_LOG("[RAOP] AirPlay 2 stream SETUP failed\n");
             disconnect();
             return false;
         }
         if (!record_ok) {
-            Serial.println("[RAOP] Retrying AirPlay 2 RECORD after stream SETUP...");
+            AK_LOG("[RAOP] Retrying AirPlay 2 RECORD after stream SETUP...\n");
             if (!doRecord()) {
-                Serial.println("[RAOP] AirPlay 2 RECORD failed");
+                AK_LOG("[RAOP] AirPlay 2 RECORD failed\n");
                 disconnect();
                 return false;
             }
         }
     } else {
-        Serial.println("[RAOP] Using AirPlay 1 (RAOP)");
+        AK_LOG("[RAOP] Using AirPlay 1 (RAOP)\n");
         if (strchr(spk.et, '4')) {
             doAuthSetup();
         }
@@ -640,7 +736,7 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
         bool prefer_rsa = (strchr(spk.et, '1') != NULL && strchr(spk.et, '0') == NULL);
         if (!doAnnounce(prefer_rsa)) {
             if (!prefer_rsa && strchr(spk.et, '1')) {
-                Serial.println("[RAOP] Retrying ANNOUNCE with RSA-AES encryption...");
+                AK_LOG("[RAOP] Retrying ANNOUNCE with RSA-AES encryption...\n");
                 if (!doAnnounce(true)) {
                     disconnect();
                     return false;
@@ -670,18 +766,22 @@ bool RaopClient::connect(const AirPlaySpeaker &spk, int initial_volume_pct) {
         }
     }
 
+    configureRtspSocket(m_rtsp_sock, true);
     m_first_pkt = true;
     m_connected = true;
-    m_last_sync_us = esp_timer_get_time();
-    m_last_keepalive_us = esp_timer_get_time();
+    uint64_t now_us = esp_timer_get_time();
+    m_last_sync_us = now_us;
+    m_last_keepalive_us = now_us;
+    m_last_rtsp_rx_us = now_us;
+    m_last_rtsp_poll_us = now_us;
     m_last_pkt_us = 0;
 
     // Send initial volume synchronously as the final step of startup (required by Sonos)
     setVolume(initial_volume_pct, true);
-    Serial.printf("[RAOP] Connected (%s) -> %s (audio=%u ctrl=%u time=%u latency=%lu)\n",
-                  m_ap2 ? "AirPlay 2" : "AirPlay 1",
-                  spk.name, m_remote_audio_port, m_remote_ctrl_port, m_remote_time_port,
-                  (unsigned long)m_latency_frames);
+    AK_LOG("[RAOP] Connected (%s) -> %s (audio=%u ctrl=%u time=%u latency=%lu)\n",
+           m_ap2 ? "AirPlay 2" : "AirPlay 1",
+           spk.name, m_remote_audio_port, m_remote_ctrl_port, m_remote_time_port,
+           (unsigned long)m_latency_frames);
     return true;
 }
 
@@ -756,8 +856,7 @@ int RaopClient::rtspSend(const uint8_t *data, int len) {
     if (!m_rtsp_encrypted) {
         int n = send(m_rtsp_sock, data, len, 0);
         if (n <= 0 && m_connected) {
-            Serial.println("[RAOP] RTSP socket send failed; marking disconnected");
-            m_connected = false;
+            markDisconnected("RTSP send failed");
         }
         return finish(n);
     }
@@ -765,7 +864,7 @@ int RaopClient::rtspSend(const uint8_t *data, int len) {
     uint8_t *enc = NULL;
     size_t enc_len = 0;
     if (!hap_chacha_encrypt(&enc, &enc_len, data, (size_t)len, m_ctrl_write_key, &m_ctrl_write_counter)) {
-        Serial.println("[RAOP] Control channel ChaCha20 encryption failed");
+        AK_LOG("[RAOP] Control channel ChaCha20 encryption failed\n");
         return finish(-1);
     }
 
@@ -777,8 +876,7 @@ int RaopClient::rtspSend(const uint8_t *data, int len) {
     }
     free(enc);
     if (sent != enc_len && m_connected) {
-        Serial.println("[RAOP] Encrypted RTSP send failed; marking disconnected");
-        m_connected = false;
+        markDisconnected("Encrypted RTSP send failed");
     }
     return finish((sent == enc_len) ? len : -1);
 }
@@ -818,11 +916,14 @@ bool RaopClient::rtspFillPlain(int timeout_ms) {
     if (n <= 0) {
         if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
             if (m_connected) {
-                Serial.println("[RAOP] RTSP socket closed by peer; marking disconnected");
-                m_connected = false;
+                markDisconnected(n == 0 ? "RTSP peer closed" : "RTSP recv error");
             }
         }
         return false;
+    }
+
+    if (m_connected) {
+        m_last_rtsp_rx_us = esp_timer_get_time();
     }
 
     if (!m_rtsp_encrypted) {
@@ -837,7 +938,8 @@ bool RaopClient::rtspFillPlain(int timeout_ms) {
     ssize_t used = hap_chacha_decrypt(&plain, &plain_len, m_rx_enc_buf, m_rx_enc_len,
                                       m_ctrl_read_key, &m_ctrl_read_counter);
     if (used < 0) {
-        Serial.println("[RAOP] Control channel ChaCha20 decryption failed");
+        AK_LOG("[RAOP] Control channel ChaCha20 decryption failed\n");
+        markDisconnected("RTSP decrypt error");
         return false;
     }
     if (used > 0) {
@@ -913,7 +1015,25 @@ void RaopClient::drainRtspResponses() {
         }
         size_t hdr_bytes = (size_t)(hdr_end_ptr + 4 - (char *)m_rx_plain_buf);
         size_t needed = hdr_bytes + (size_t)clen;
-        if (m_rx_plain_len < needed) break;
+        if (clen < 0 || m_rx_plain_len < needed) break;
+
+        int code = 0;
+        if (sscanf((char *)m_rx_plain_buf, "RTSP/%*s %d", &code) == 1 && m_connected) {
+            m_last_rtsp_rx_us = esp_timer_get_time();
+            if (code == 200) {
+                ++m_feedback_ok;
+            } else if (code == 454 || code == 403 || code == 455 || code >= 500) {
+                ++m_feedback_err;
+                char status_line[64] = {0};
+                const char *eol = strstr((char *)m_rx_plain_buf, "\r\n");
+                size_t slen = eol ? (size_t)(eol - (char *)m_rx_plain_buf) : 0;
+                if (slen >= sizeof(status_line)) slen = sizeof(status_line) - 1;
+                if (slen > 0) memcpy(status_line, m_rx_plain_buf, slen);
+                AK_LOG("[RAOP] Fatal async RTSP reply (%s)\n", status_line);
+                markDisconnected("RTSP error response");
+            }
+        }
+
         memmove(m_rx_plain_buf, m_rx_plain_buf + needed, m_rx_plain_len - needed + 1);
         m_rx_plain_len -= needed;
     }
@@ -1033,7 +1153,7 @@ bool RaopClient::execRtsp(const char *cmd, const char *uri_override,
     }
 
     if (resp_body_out && clen > 0) {
-        uint8_t *b = (uint8_t *)malloc(clen + 1);
+        uint8_t *b = (uint8_t *)raop_alloc(clen + 1);
         if (b) {
             memcpy(b, m_rx_plain_buf + hdr_bytes, clen);
             b[clen] = '\0';
@@ -1061,9 +1181,7 @@ bool RaopClient::reconnectRtspSocket() {
     m_rtsp_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_rtsp_sock < 0) return false;
 
-    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
-    setsockopt(m_rtsp_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(m_rtsp_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    configureRtspSocket(m_rtsp_sock, false);
 
     struct sockaddr_in peer_in = {};
     peer_in.sin_family = AF_INET;
@@ -1121,23 +1239,27 @@ bool RaopClient::doGetInfo(bool *supports_transient_out, bool *pin_required_out)
     const uint64_t AP2_TRANSIENT_MASK =
         (1ULL << 52) | (1ULL << 48) | (1ULL << 47) | (1ULL << 46) | (1ULL << 38);
     bool transient = ((features & AP2_TRANSIENT_MASK) != 0) || ((status_flags & 0x04) != 0);
-    // statusFlags: 0x08 = PinRequired, 0x200 = OneTimePairingRequired
-    bool pin_req = ((status_flags & 0x208) != 0);
+    // statusFlags: 0x08 = PinRequired; 0x200 = OneTimePairingRequired (still attempt transient first).
+    bool pin_req = ((status_flags & 0x08) != 0);
     if (supports_transient_out) *supports_transient_out = transient;
     if (pin_required_out) *pin_required_out = pin_req;
 
-    Serial.printf("[RAOP] /info: model=%s ver=%s features=0x%llx statusFlags=0x%llx transient=%d pinReq=%d\n",
-                  model ? model : "?", src_ver ? src_ver : "?",
-                  (unsigned long long)features, (unsigned long long)status_flags,
-                  transient ? 1 : 0, pin_req ? 1 : 0);
+    AK_LOG("[RAOP] /info: model=%s ver=%s features=0x%llx statusFlags=0x%llx transient=%d pinReq=%d\n",
+           model ? model : "?", src_ver ? src_ver : "?",
+           (unsigned long long)features, (unsigned long long)status_flags,
+           transient ? 1 : 0, pin_req ? 1 : 0);
 
     plb_free(root);
     return true;
 }
 
-bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejected_out) {
+bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejected_out,
+                                    int hkp_version, int *http_status_out) {
     if (auth_rejected_out) *auth_rejected_out = false;
+    if (http_status_out) *http_status_out = 0;
     const char *pin = (pin_override && pin_override[0]) ? pin_override : "3939";
+    char hkp_hdr[24];
+    snprintf(hkp_hdr, sizeof(hkp_hdr), "X-Apple-HKP: %d\r\n", hkp_version);
     // M1: State=1, Method=0 (PairSetup), Flags=0x10 (Transient)
     const uint8_t m1_tlv[] = {
         0x06, 0x01, 0x01, // TLVType_State = 1
@@ -1149,27 +1271,21 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
     int m2_len = 0;
     int m1_status = 0;
     if (!execRtsp("POST", "/pair-setup", "application/octet-stream", m1_tlv, sizeof(m1_tlv),
-                  "X-Apple-HKP: 4\r\n", NULL, 0, &m2_body, &m2_len, &m1_status) || !m2_body || m2_len <= 0) {
-        Serial.printf("[RAOP] pair-setup M1->M2 HTTP failed (status=%d)\n", m1_status);
+                  hkp_hdr, NULL, 0, &m2_body, &m2_len, &m1_status) || !m2_body || m2_len <= 0) {
+        if (http_status_out) *http_status_out = m1_status;
+        AK_LOG("[RAOP] pair-setup (HKP=%d) M1->M2 HTTP failed (status=%d)\n", hkp_version, m1_status);
         if (auth_rejected_out && (m1_status == 470 || m1_status == 401)) {
             *auth_rejected_out = true;
-        }
-        if (m1_status == 403) {
-            if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                strncpy(g_app.pin_halted_ip, m_speaker.ip, sizeof(g_app.pin_halted_ip) - 1);
-                snprintf(g_app.status_text, sizeof(g_app.status_text), "AirPlay Locked (%s)", m_speaker.name);
-                xSemaphoreGive(g_app.mutex);
-            }
-            app_notify_pin_toast("AIRPLAY LOCKED", "Allow Anyone on Network", 0xEF4444);
         }
         free(m2_body);
         return false;
     }
+    if (http_status_out) *http_status_out = m1_status;
 
     uint8_t err_code = 0;
     int err_len = 0;
     if (tlv8_extract(m2_body, m2_len, 0x07, &err_code, 1, &err_len) && err_len > 0) {
-        Serial.printf("[RAOP] pair-setup M2 returned TLV error %u\n", err_code);
+        AK_LOG("[RAOP] pair-setup (HKP=%d) M2 returned TLV error %u\n", hkp_version, err_code);
         if (auth_rejected_out && (err_code == 2 || err_code == 6)) {
             *auth_rejected_out = true;
         }
@@ -1177,15 +1293,16 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
         return false;
     }
 
-    uint8_t *pkB_bytes = (uint8_t *)malloc(384);
+    uint8_t *pkB_bytes = (uint8_t *)raop_alloc(384);
     uint8_t salt_bytes[32] = {0};
     int pkB_len = 0, salt_len = 0;
-    bool ok_m2 = tlv8_extract(m2_body, m2_len, 0x03, pkB_bytes, 384, &pkB_len) &&
+    bool ok_m2 = pkB_bytes &&
+                 tlv8_extract(m2_body, m2_len, 0x03, pkB_bytes, 384, &pkB_len) &&
                  tlv8_extract(m2_body, m2_len, 0x02, salt_bytes, sizeof(salt_bytes), &salt_len);
     free(m2_body);
 
     if (!ok_m2 || pkB_len == 0 || salt_len != 16) {
-        Serial.printf("[RAOP] pair-setup M2 missing pkB (%d) or salt (%d)\n", pkB_len, salt_len);
+        AK_LOG("[RAOP] pair-setup (HKP=%d) M2 missing pkB (%d) or salt (%d)\n", hkp_version, pkB_len, salt_len);
         free(pkB_bytes);
         return false;
     }
@@ -1267,8 +1384,8 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
     mbedtls_sha512_free(&sha_ctx);
 
     size_t pkA_len = mbedtls_mpi_size(&A);
-    uint8_t *pkA_bytes = (uint8_t *)malloc(pkA_len ? pkA_len : 1);
-    mbedtls_mpi_write_binary(&A, pkA_bytes, pkA_len);
+    uint8_t *pkA_bytes = (uint8_t *)raop_alloc(pkA_len ? pkA_len : 1);
+    if (pkA_bytes) mbedtls_mpi_write_binary(&A, pkA_bytes, pkA_len);
 
     mbedtls_mpi_free(&N); mbedtls_mpi_free(&g); mbedtls_mpi_free(&s); mbedtls_mpi_free(&B);
     mbedtls_mpi_free(&a); mbedtls_mpi_free(&A); mbedtls_mpi_free(&k); mbedtls_mpi_free(&u);
@@ -1276,7 +1393,12 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
     mbedtls_mpi_free(&tmp1); mbedtls_mpi_free(&tmp2); mbedtls_mpi_free(&tmp3); mbedtls_mpi_free(&RR);
 
     // Format M3 TLV: State=3, PublicKey=pkA, Proof=M1_proof
-    uint8_t *m3_tlv = (uint8_t *)malloc(512);
+    uint8_t *m3_tlv = (uint8_t *)raop_alloc(512);
+    if (!pkA_bytes || !m3_tlv) {
+        free(pkA_bytes);
+        free(m3_tlv);
+        return false;
+    }
     int m3_pos = 0;
     uint8_t state3 = 0x03;
     m3_pos += tlv8_append(m3_tlv + m3_pos, 0x06, &state3, 1);
@@ -1286,19 +1408,25 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
 
     uint8_t *m4_body = NULL;
     int m4_len = 0;
+    int m4_status = 0;
     bool ok_m4 = execRtsp("POST", "/pair-setup", "application/octet-stream", m3_tlv, m3_pos,
-                          "X-Apple-HKP: 4\r\n", NULL, 0, &m4_body, &m4_len);
+                          hkp_hdr, NULL, 0, &m4_body, &m4_len, &m4_status);
     free(m3_tlv);
 
     if (!ok_m4 || !m4_body || m4_len <= 0) {
-        Serial.println("[RAOP] pair-setup M3->M4 HTTP failed");
+        AK_LOG("[RAOP] pair-setup (HKP=%d) M3->M4 HTTP failed (status=%d)\n", hkp_version, m4_status);
+        if (http_status_out) *http_status_out = m4_status;
+        if (auth_rejected_out && (m4_status == 470 || m4_status == 401)) {
+            *auth_rejected_out = true;
+        }
         free(m4_body);
         return false;
     }
+    if (http_status_out) *http_status_out = m4_status;
 
     if (tlv8_extract(m4_body, m4_len, 0x07, &err_code, 1, &err_len) && err_len > 0) {
-        Serial.printf("[RAOP] pair-setup M4 returned TLV error %u\n", err_code);
-        if (auth_rejected_out && err_code == 2) {
+        AK_LOG("[RAOP] pair-setup (HKP=%d) M4 returned TLV error %u\n", hkp_version, err_code);
+        if (auth_rejected_out && (err_code == 2 || err_code == 6)) {
             *auth_rejected_out = true;
         }
         free(m4_body);
@@ -1311,7 +1439,7 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
     free(m4_body);
 
     if (!has_proof || m2_proof_len != 64 || memcmp(M2_proof, H_AMK, 64) != 0) {
-        Serial.println("[RAOP] pair-setup M4 server proof verification failed");
+        AK_LOG("[RAOP] pair-setup (HKP=%d) M4 server proof verification failed\n", hkp_version);
         return false;
     }
 
@@ -1331,7 +1459,7 @@ bool RaopClient::doAp2PairTransient(const char *pin_override, bool *auth_rejecte
     free(m_rx_plain_buf); m_rx_plain_buf = NULL; m_rx_plain_len = 0;
     m_rtsp_encrypted = true;
 
-    Serial.println("[RAOP] AirPlay 2 transient pairing succeeded! Control channel encrypted.");
+    AK_LOG("[RAOP] AirPlay 2 transient pairing succeeded (HKP=%d)! Control channel encrypted.\n", hkp_version);
     return true;
 }
 
@@ -1360,7 +1488,7 @@ bool RaopClient::doAp2PairPinPersistent(const char *pin_code,
                                         const uint8_t *pre_pkB, int pre_pkB_len) {
     if (!pin_code || strlen(pin_code) < 4) return false;
 
-    uint8_t *pkB_bytes = (uint8_t *)malloc(384);
+    uint8_t *pkB_bytes = (uint8_t *)raop_alloc(384);
     if (!pkB_bytes) return false;
     uint8_t salt_bytes[32] = {0};
     int pkB_len = 0, salt_len = 0;
@@ -1467,15 +1595,20 @@ bool RaopClient::doAp2PairPinPersistent(const char *pin_code,
     mbedtls_sha512_free(&sha_ctx);
 
     size_t pkA_len = mbedtls_mpi_size(&A);
-    uint8_t *pkA_bytes = (uint8_t *)malloc(pkA_len ? pkA_len : 1);
-    mbedtls_mpi_write_binary(&A, pkA_bytes, pkA_len);
+    uint8_t *pkA_bytes = (uint8_t *)raop_alloc(pkA_len ? pkA_len : 1);
+    if (pkA_bytes) mbedtls_mpi_write_binary(&A, pkA_bytes, pkA_len);
 
     mbedtls_mpi_free(&N); mbedtls_mpi_free(&g); mbedtls_mpi_free(&s); mbedtls_mpi_free(&B);
     mbedtls_mpi_free(&a); mbedtls_mpi_free(&A); mbedtls_mpi_free(&k); mbedtls_mpi_free(&u);
     mbedtls_mpi_free(&x); mbedtls_mpi_free(&v); mbedtls_mpi_free(&S);
     mbedtls_mpi_free(&tmp1); mbedtls_mpi_free(&tmp2); mbedtls_mpi_free(&tmp3); mbedtls_mpi_free(&RR);
 
-    uint8_t *m3_tlv = (uint8_t *)malloc(512);
+    uint8_t *m3_tlv = (uint8_t *)raop_alloc(512);
+    if (!pkA_bytes || !m3_tlv) {
+        free(pkA_bytes);
+        free(m3_tlv);
+        return false;
+    }
     int m3_pos = 0;
     uint8_t state3 = 0x03;
     m3_pos += tlv8_append(m3_tlv + m3_pos, 0x06, &state3, 1);
@@ -1736,7 +1869,7 @@ bool RaopClient::promptAndPairWithPin() {
         m1_ok = false;
     }
 
-    uint8_t *pkB_bytes = (uint8_t *)malloc(384);
+    uint8_t *pkB_bytes = (uint8_t *)raop_alloc(384);
     uint8_t salt_bytes[32] = {0};
     int pkB_len = 0, salt_len = 0;
     bool ok_m2 = m1_ok && pkB_bytes && m2_body && m2_len > 0 &&
@@ -1956,17 +2089,36 @@ void RaopClient::connectEventChannel(uint16_t event_port) {
     }
 
     fcntl(m_event_sock, F_SETFL, flags & (~O_NONBLOCK));
-    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
-    setsockopt(m_event_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(m_event_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    Serial.printf("[RAOP] Connected to AirPlay 2 reverse event channel port %u\n", event_port);
+    int yes = 1;
+    setsockopt(m_event_sock, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    setsockopt(m_event_sock, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+    int tos = 0xA0;
+    setsockopt(m_event_sock, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+    struct timeval rcv_tv = {.tv_sec = 2, .tv_usec = 0};
+    struct timeval snd_tv = {.tv_sec = 0, .tv_usec = 150000};
+    setsockopt(m_event_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    setsockopt(m_event_sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    AK_LOG("[RAOP] Connected to AirPlay 2 reverse event channel port %u\n", event_port);
 }
 
 void RaopClient::pollEventChannel() {
     if (m_event_sock < 0) return;
     uint8_t raw[1024];
     int n = recv(m_event_sock, raw, sizeof(raw), MSG_DONTWAIT);
-    if (n <= 0) return;
+    if (n == 0) {
+        AK_LOG("[RAOP] Event channel closed by peer\n");
+        close(m_event_sock);
+        m_event_sock = -1;
+        return;
+    }
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            AK_LOG("[RAOP] Event channel recv error=%d\n", errno);
+            close(m_event_sock);
+            m_event_sock = -1;
+        }
+        return;
+    }
 
     if (!buf_append(&m_ev_enc_buf, &m_ev_enc_len, raw, (size_t)n)) return;
     if (m_ev_enc_len < 2) return;
@@ -1976,6 +2128,7 @@ void RaopClient::pollEventChannel() {
     ssize_t used = hap_chacha_decrypt(&plain, &plain_len, m_ev_enc_buf, m_ev_enc_len,
                                       m_ev_read_key, &m_ev_read_counter);
     if (used < 0) {
+        AK_LOG("[RAOP] Event channel decrypt failed\n");
         close(m_event_sock);
         m_event_sock = -1;
         return;
@@ -1995,6 +2148,13 @@ void RaopClient::pollEventChannel() {
         char *cl_ptr = strcasestr((char *)m_ev_plain_buf, "Content-Length:");
         if (cl_ptr && cl_ptr < end) clen = (size_t)strtoul(cl_ptr + 15, NULL, 10);
         if (m_ev_plain_len < hlen + clen) break;
+
+        char ev_line[72] = {0};
+        const char *ev_eol = strstr((char *)m_ev_plain_buf, "\r\n");
+        size_t ev_llen = ev_eol ? (size_t)(ev_eol - (char *)m_ev_plain_buf) : hlen;
+        if (ev_llen >= sizeof(ev_line)) ev_llen = sizeof(ev_line) - 1;
+        memcpy(ev_line, m_ev_plain_buf, ev_llen);
+        AK_LOG("[RAOP] Event rx: %s (body=%u)\n", ev_line, (unsigned)clen);
 
         char cseq[16] = "";
         char *cs_ptr = strcasestr((char *)m_ev_plain_buf, "CSeq:");
@@ -2065,14 +2225,17 @@ bool RaopClient::doAp2SetupStream() {
                 int64_t v = 0;
                 if (plb_get_int(s0, "dataPort", &v)) m_remote_audio_port = (uint16_t)v;
                 if (plb_get_int(s0, "controlPort", &v)) m_remote_ctrl_port = (uint16_t)v;
+                if (plb_get_int(s0, "audioLatency", &v) && v > 11025 && v < 220500) {
+                    m_latency_frames = (uint32_t)v;
+                }
             }
             plb_free(rroot);
         }
     }
     free(rsp_body);
 
-    Serial.printf("[RAOP] AirPlay 2 stream SETUP: dataPort=%u controlPort=%u\n",
-                  m_remote_audio_port, m_remote_ctrl_port);
+    AK_LOG("[RAOP] AirPlay 2 stream SETUP: dataPort=%u controlPort=%u latency=%lu\n",
+           m_remote_audio_port, m_remote_ctrl_port, (unsigned long)m_latency_frames);
     return (m_remote_audio_port != 0 && m_remote_ctrl_port != 0);
 }
 
@@ -2324,7 +2487,9 @@ void RaopClient::sendSyncPacket(bool first) {
     dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = m_peer_ip_addr;
     dst.sin_port = htons(m_remote_ctrl_port);
-    sendto(m_ctrl_sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst));
+    if (sendto(m_ctrl_sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst)) == sizeof(pkt)) {
+        ++m_sync_sent;
+    }
 }
 
 bool RaopClient::acceptFrames() const {
@@ -2343,16 +2508,22 @@ void RaopClient::maybeLogRaop1s(uint64_t now_us) {
     if (now_us - m_last_sync_us >= 1000000ULL) {
         sendSyncPacket(false);
         m_last_sync_us = now_us;
-        Serial.printf("[RAOP-1S] seq=%u txOk=%lu retry=%lu drop=%lu errno=%d retr=%lu ntp=%lu heap=%u largest=%u\n",
-                      (unsigned)m_seq_num,
-                      (unsigned long)m_tx_ok_1s,
-                      (unsigned long)m_tx_retry_1s,
-                      (unsigned long)m_tx_drop_1s,
-                      m_last_tx_errno,
-                      (unsigned long)m_retransmits,
-                      (unsigned long)m_ntp_replies,
-                      (unsigned)ESP.getFreeHeap(),
-                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        AK_LOG("[RAOP-1S] seq=%u txOk=%lu rty=%lu drp=%lu err=%d nack=%lu/%lu retx=%lu exp=%lu ntp=%lu fb=%lu/%lu lag=%ldms heap=%u/%u\n",
+               (unsigned)m_seq_num,
+               (unsigned long)m_tx_ok_1s,
+               (unsigned long)m_tx_retry_1s,
+               (unsigned long)m_tx_drop_1s,
+               m_last_tx_errno,
+               (unsigned long)m_nack_requests,
+               (unsigned long)m_nack_repeats,
+               (unsigned long)m_retransmits,
+               (unsigned long)m_expired_repairs,
+               (unsigned long)m_ntp_replies,
+               (unsigned long)m_feedback_ok,
+               (unsigned long)m_feedback_err,
+               (long)m_head_lag_ms,
+               (unsigned)ESP.getFreeHeap(),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         m_tx_ok_1s = 0;
         m_tx_retry_1s = 0;
         m_tx_drop_1s = 0;
@@ -2365,11 +2536,21 @@ bool RaopClient::sendChunk(const int16_t *stereo_pcm_352) {
 
     const uint64_t packet_start = esp_timer_get_time();
     uint64_t now_ts = ntp_to_ts(get_ntp_now(NULL, NULL), RAOP_SAMPLE_RATE);
-    // Only force a hard RTP timestamp resync on the first packet or if clock drifted by >1000ms (44100 frames);
-    // smaller scheduling jitter is absorbed seamlessly by the speaker's 2000ms buffer via continuous m_head_ts!
-    bool resync = m_first_pkt || (now_ts > m_head_ts + 44100ULL) || (m_head_ts > now_ts + 22050ULL);
+    int64_t lag_frames = (int64_t)now_ts - (int64_t)m_head_ts;
+    m_head_lag_ms = (int32_t)((lag_frames * 1000LL) / (int64_t)RAOP_SAMPLE_RATE);
+    // Keep continuous RTP timestamps up to just under the speaker's playout latency
+    // (~1.8s on AirPlay 2, ~0.8s on AirPlay 1) so transient scheduling stalls drain cleanly
+    // without triggering unnecessary hard playout resets.
+    uint64_t max_lag_frames = (m_latency_frames > 17640U) ? (m_latency_frames - 8820U) : 35280U;
+    bool resync = m_first_pkt || (now_ts > m_head_ts + max_lag_frames) || (m_head_ts > now_ts + 22050ULL);
     if (resync) {
+        if (!m_first_pkt) {
+            ++m_resync_count;
+            AK_LOG("[RAOP] Hard RTP resync (lag=%ldms max=%lums)\n",
+                   (long)m_head_lag_ms, (unsigned long)((max_lag_frames * 1000ULL) / RAOP_SAMPLE_RATE));
+        }
         m_head_ts = now_ts;
+        m_head_lag_ms = 0;
         sendSyncPacket(true);
         m_last_sync_us = packet_start;
     }
@@ -2405,11 +2586,13 @@ bool RaopClient::sendChunk(const int16_t *stereo_pcm_352) {
     int total_len = 0;
     if (m_ap2) {
         // AirPlay 2: RTP header (12B) in clear, ALAC payload encrypted with ChaCha20-Poly1305
-        // using shk, AAD = rtp_pkt[4..11] (timestamp + ssrc), nonce[4..5] = seq (LE),
-        // followed by 16B tag + 8B nonce suffix
+        // using shk, AAD = rtp_pkt[4..11] (timestamp + ssrc), nonce[4..11] = 64-bit LE counter
+        // (avoids 16-bit m_seq_num nonce reuse at ~8.7 min), followed by 16B tag + 8B nonce suffix.
         uint8_t nonce[12] = {0};
-        nonce[4] = (uint8_t)(m_seq_num & 0xFF);
-        nonce[5] = (uint8_t)((m_seq_num >> 8) & 0xFF);
+        uint64_t pkt_nonce = ++m_audio_nonce;
+        for (int b = 0; b < 8; ++b) {
+            nonce[4 + b] = (uint8_t)(pkt_nonce >> (8 * b));
+        }
         uint8_t tag[AP2_TAG_SIZE];
         unsigned long long maclen = 0;
         int rc = crypto_aead_chacha20poly1305_ietf_encrypt_detached(
@@ -2476,10 +2659,10 @@ bool RaopClient::sendChunk(const int16_t *stereo_pcm_352) {
             if (gap_ms > m_max_audio_gap_ms) m_max_audio_gap_ms = gap_ms;
             if (gap_ms > 50) {
                 ++m_audio_gap_events;
-                Serial.printf("[RAOP-GAP] gap=%lums seq=%u retries=%lu retr=%lu heap=%u\n",
-                              (unsigned long)gap_ms, (unsigned)m_seq_num,
-                              (unsigned long)m_audio_tx.retries, (unsigned long)m_retransmits,
-                              (unsigned)ESP.getFreeHeap());
+                AK_LOG("[RAOP-GAP] gap=%lums seq=%u retries=%lu retr=%lu heap=%u\n",
+                       (unsigned long)gap_ms, (unsigned)m_seq_num,
+                       (unsigned long)m_audio_tx.retries, (unsigned long)m_retransmits,
+                       (unsigned)ESP.getFreeHeap());
             }
         }
         m_last_pkt_us = done_us;
@@ -2500,8 +2683,10 @@ bool RaopClient::flushUnsentPacket() {
         return false;
     }
     uint64_t pre_us = esp_timer_get_time();
-    if (m_unsent_last_try_us && (pre_us - m_unsent_last_try_us) < 4000ULL) {
-        return false; // Rate-limit local TX queue probes to once every 4ms (~half an RTP frame)
+    uint64_t held_us = (m_unsent_since_us && pre_us > m_unsent_since_us) ? (pre_us - m_unsent_since_us) : 0ULL;
+    uint64_t retry_gap_us = (held_us < 20000ULL) ? 4000ULL : (held_us < 80000ULL ? 8000ULL : 12000ULL);
+    if (m_unsent_last_try_us && (pre_us - m_unsent_last_try_us) < retry_gap_us) {
+        return false; // Rate-limit local TX queue probes with gentle backoff (4ms -> 8ms -> 12ms)
     }
     m_unsent_last_try_us = pre_us;
 
@@ -2564,9 +2749,15 @@ void RaopClient::handleControlSocket() {
         for (uint16_t i = 0; i < count; ++i) {
             uint16_t target = first + i;
             BacklogSlot &slot = m_backlog[target % BACKLOG_SIZE];
-            if (slot.seq == target && slot.len && !slot.repair_pending) {
-                slot.repair_pending = true;
-                ++m_pending_repairs;
+            if (slot.seq == target && slot.len) {
+                ++m_nack_requests;
+                if (slot.last_sent_us != 0 && !slot.repair_pending) {
+                    ++m_nack_repeats;
+                }
+                if (!slot.repair_pending) {
+                    slot.repair_pending = true;
+                    ++m_pending_repairs;
+                }
             }
         }
     }
@@ -2578,28 +2769,45 @@ void RaopClient::sendPendingRepair() {
         now - m_last_repair_us < 4000ULL ||
         (m_last_pkt_us && now - m_last_pkt_us < 2500ULL) ||
         (m_last_reject_us && now - m_last_reject_us < 20000ULL)) return;
+
+    uint32_t lat_pkts = (m_latency_frames / RAOP_CHUNK_FRAMES) + 16U;
+    uint16_t max_age = (lat_pkts >= BACKLOG_SIZE) ? (uint16_t)(BACKLOG_SIZE - 1) : (uint16_t)lat_pkts;
     for (int i = 0; i < BACKLOG_SIZE; ++i) {
-        BacklogSlot &slot = m_backlog[m_repair_cursor++ % BACKLOG_SIZE];
-        if (!slot.repair_pending || (slot.last_sent_us && now - slot.last_sent_us < 15000ULL)) continue;
-        struct sockaddr_in dst = {};
-        dst.sin_family = AF_INET; dst.sin_addr.s_addr = m_peer_ip_addr;
-        dst.sin_port = htons(m_ap2 ? m_remote_audio_port : m_remote_ctrl_port);
-        const uint8_t *data = slot.data;
-        int len = slot.len;
-        if (!m_ap2) {
-            m_rtp_pkt[0] = 0x80; m_rtp_pkt[1] = 0xD6;
-            m_rtp_pkt[2] = 0; m_rtp_pkt[3] = 1;
-            memcpy(m_rtp_pkt + 4, slot.data, slot.len);
-            data = m_rtp_pkt; len += 4;
+        BacklogSlot &slot = m_backlog[i];
+        if (slot.repair_pending && (uint16_t)(m_seq_num - slot.seq) > max_age) {
+            slot.repair_pending = false;
+            if (m_pending_repairs) --m_pending_repairs;
+            ++m_expired_repairs;
         }
-        int n = sendto(m_ap2 ? m_audio_sock : m_ctrl_sock, data, len, 0,
+    }
+    if (!m_pending_repairs) return;
+
+    uint16_t start_seq = (uint16_t)(m_seq_num - max_age);
+    for (uint16_t age = 0; age <= max_age; ++age) {
+        uint16_t target_seq = (uint16_t)(start_seq + age);
+        BacklogSlot &slot = m_backlog[target_seq % BACKLOG_SIZE];
+        if (slot.seq != target_seq || !slot.repair_pending || !slot.len ||
+            (slot.last_sent_us && now - slot.last_sent_us < 15000ULL)) continue;
+        struct sockaddr_in dst = {};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = m_peer_ip_addr;
+        uint16_t dst_port = m_remote_ctrl_port ? m_remote_ctrl_port : m_remote_audio_port;
+        dst.sin_port = htons(dst_port);
+        m_rtp_pkt[0] = 0x80;
+        m_rtp_pkt[1] = 0xD6;
+        m_rtp_pkt[2] = (uint8_t)((slot.seq >> 8) & 0xFF);
+        m_rtp_pkt[3] = (uint8_t)(slot.seq & 0xFF);
+        memcpy(m_rtp_pkt + 4, slot.data, slot.len);
+        int len = (int)slot.len + 4;
+        int n = sendto(m_ctrl_sock, m_rtp_pkt, len, 0,
                        (struct sockaddr *)&dst, sizeof(dst));
         m_last_repair_us = now;
         if (m_repair_tx.record(n, len, n < 0 ? errno : EIO)) {
             slot.last_sent_us = now;
             slot.repair_pending = false;
-            --m_pending_repairs;
+            if (m_pending_repairs) --m_pending_repairs;
             ++m_retransmits;
+            ++m_retx_seq;
         } else {
             m_last_reject_us = now;
         }
@@ -2614,16 +2822,21 @@ void RaopClient::pollControlAndKeepalive(bool allow_repair) {
     if (allow_repair && m_unsent_len == 0) sendPendingRepair();
 
     uint64_t now_us = esp_timer_get_time();
-    static uint64_t s_last_rtsp_poll_us = 0;
-    if (now_us - s_last_rtsp_poll_us >= 15000ULL) {
-        s_last_rtsp_poll_us = now_us;
+    if (now_us >= m_last_rtsp_poll_us && (now_us - m_last_rtsp_poll_us) >= 15000ULL) {
+        m_last_rtsp_poll_us = now_us;
         drainRtspResponses();
         if (m_ap2) {
             pollEventChannel();
         }
+        now_us = esp_timer_get_time();
     }
-    uint64_t keepalive_us = m_ap2 ? 5000000ULL : 15000000ULL;
-    if (now_us - m_last_keepalive_us >= keepalive_us) {
+    if (m_ap2 && m_connected && m_last_rtsp_rx_us > 0 && now_us > m_last_rtsp_rx_us &&
+        (now_us - m_last_rtsp_rx_us) > 20000000ULL) {
+        markDisconnected("RTSP feedback timeout (>20s)");
+        return;
+    }
+    uint64_t keepalive_us = m_ap2 ? 2000000ULL : 15000000ULL;
+    if (now_us >= m_last_keepalive_us && (now_us - m_last_keepalive_us) >= keepalive_us) {
         m_last_keepalive_us = now_us;
         bool ok = false;
         if (m_ap2) {
@@ -2632,8 +2845,7 @@ void RaopClient::pollControlAndKeepalive(bool allow_repair) {
             ok = sendRtspAsync("OPTIONS", "*", NULL, NULL, 0, NULL);
         }
         if (!ok) {
-            Serial.println("[RAOP] Keepalive send failed; marking disconnected");
-            m_connected = false;
+            markDisconnected("Keepalive send failed");
         }
     }
 }
@@ -2680,7 +2892,7 @@ void RaopClient::timingTaskLoop() {
         struct sockaddr_in client_in = {};
         socklen_t clen = sizeof(client_in);
         int n = recvfrom(sock, &req, sizeof(req), 0, (struct sockaddr *)&client_in, &clen);
-        if (n >= (int)sizeof(req) && m_timing_running) {
+        if (n >= (int)sizeof(req) && (req.type & 0x7F) == 0x52 && m_timing_running) {
             uint32_t sec = 0, frac = 0;
             get_ntp_now(&sec, &frac);
             rsp = req;
@@ -2691,8 +2903,16 @@ void RaopClient::timingTaskLoop() {
             rsp.recv_frac = htonl(frac);
             rsp.send_sec = htonl(sec);
             rsp.send_frac = htonl(frac);
-            if (sendto(sock, &rsp, sizeof(rsp), 0, (struct sockaddr *)&client_in, clen) == sizeof(rsp))
+            int sent = sendto(sock, &rsp, sizeof(rsp), 0, (struct sockaddr *)&client_in, clen);
+            if (sent < 0 && (errno == ENOMEM || errno == EAGAIN) && m_timing_running) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+                sent = sendto(sock, &rsp, sizeof(rsp), 0, (struct sockaddr *)&client_in, clen);
+            }
+            if (sent == (int)sizeof(rsp)) {
                 m_ntp_replies++;
+            } else {
+                m_ntp_errors++;
+            }
         }
         m_timing_busy = false;
     }

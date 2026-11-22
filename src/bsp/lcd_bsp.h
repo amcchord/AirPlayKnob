@@ -39,6 +39,8 @@ bool bsp_is_swipe_consumed(void);
 bool bsp_was_touch_dragged(void);
 uint32_t bsp_get_fps(void);
 uint32_t bsp_get_frame_us(void);
+void bsp_lcd_set_paused(bool paused);
+bool bsp_lcd_is_paused(void);
 
 #ifdef __cplusplus
 }

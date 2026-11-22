@@ -9,7 +9,7 @@
 #define MAX_PRESETS        48
 #define MAX_SPEAKERS       48
 #define MAX_WIFI_SCAN      20
-#define AIRPLAYKNOB_BUILD_ID "v1.1.0"
+#define AIRPLAYKNOB_BUILD_ID "v1.2.0"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -120,6 +120,23 @@ struct AppState {
     uint32_t raop_max_audio_gap_ms;
     uint32_t raop_audio_gap_events;
     uint32_t raop_max_control_write_ms;
+    uint32_t raop_connect_count;
+    uint32_t raop_disconnect_count;
+    char raop_last_disconnect_reason[48];
+    uint32_t raop_feedback_ok;
+    uint32_t raop_feedback_err;
+    uint32_t raop_ntp_errors;
+    uint32_t raop_sync_sent;
+    uint32_t raop_resync_count;
+    int32_t raop_head_lag_ms;
+    uint32_t raop_nack_requests;
+    uint32_t raop_nack_repeats;
+    uint32_t raop_expired_repairs;
+    uint32_t wifi_reconnect_count;
+    uint32_t wifi_bssid_failover_count;
+    uint32_t radio_reconnect_count;
+    uint32_t radio_http_stall_count;
+    char radio_mirror[24];
 
     // AirPlay 4-Digit PIN Pairing State
     bool pin_prompt_active;
@@ -175,6 +192,7 @@ void app_state_init(void);
 void app_state_save_presets(void);
 void app_state_reset_default_presets(void);
 void app_state_save_playback(void);
+void app_state_flush_prefs_now(void);
 void app_state_save_wifi(const char *ssid, const char *pass);
 void app_select_preset(int index, bool auto_play);
 void app_select_speaker(int index);
@@ -189,3 +207,6 @@ bool app_is_ap2_speaker_paired(const char *ip);
 void app_mark_ap2_speaker_paired(const char *ip);
 void app_report_wifi_stream_stall(void);
 void app_mark_wifi_stream_healthy(void);
+void app_set_wifi_tx_power_qdbm(int8_t qdbm);
+int8_t app_get_wifi_tx_power_qdbm(void);
+bool app_pin_wifi_bssid(const char *bssid_str, int channel);

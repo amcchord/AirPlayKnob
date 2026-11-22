@@ -521,3 +521,58 @@
   Updated all repository documentation, verified all 5 host test suites, built
   credential-free `v1.1.0` factory and OTA binaries in a clean worktree, merged
   to `main`, and published GitHub Release `v1.1.0`.
+
+## 2026-11-21 — v1.2.0 AirPlay 2 reliability hardening, RF diagnostics & multi-speaker verification
+
+- **AirPlay 2 pairing & keepalive fixes**:
+  - Diagnosed and eliminated a `uint64_t` underflow in
+    `RaopClient::pollControlAndKeepalive()` (resampling `now_us` after
+    `drainRtspResponses()` and raising the feedback timeout to `20s`) and an
+    `M3->M4` `http_status_out` overwrite bug in `doAp2PairTransient()` that left
+    stale `200` on `status=0` timeouts, falsely escalating to `HKP=3` -> 4-digit
+    PIN prompt -> `pin_halted_ip` lockout. Extracted host-testable pairing
+    decision helpers (`ap2_after_hkp4_failure()`, `ap2_after_hkp3_failure()`) and
+    wifi failover filtering (`wifi_failover_candidate_allowed()`) in
+    `include/network_diagnostics.h`, with expanded regression coverage in
+    `tests/test_network_policy.py`.
+  - Fixed `0x80 0xD6` repair headers to transmit `slot.seq`, switched the
+    ChaCha20 RTP audio nonce to a 64-bit monotonic LE counter `m_audio_nonce`,
+    routed `plist_bin.c` and PIN pairing buffers to PSRAM (`raop_alloc`), added
+    `noteAudioPause()` + post-underrun cushion + staged `flushUnsentPacket()`
+    backoff (`4 -> 8 -> 12 ms`), and required two degraded 15s `[RAOP-HEALTH]`
+    windows before signaling Wi-Fi stalls.
+- **Core 1 responsiveness, Wi-Fi TX power & observability**:
+  - Tuned LVGL task timing (`MAX_DELAY=15, MIN_DELAY=2, PRIO=2`) and added
+    lock-free `radio_get_vu_snapshot()` + PSRAM chunked `/api/status`, fixing
+    Core 1 HTTP/OTA starvation during active rendering.
+  - Raised default Wi-Fi max TX power to `20.0 dBm` (`80`), balanced
+    `dynamic_tx_buf_num=28` / `cache_tx_buf_num=64`, tightened same-channel
+    weak-AP failover guards, added PSRAM 320-line circular logger (`AK_LOG` /
+    `GET /api/logs?since=`), added raw HTTP firmware OTA (`POST /api/ota_raw`),
+    set `ArduinoOTA.setTimeout(10000)`, and fixed JSON colons in
+    `extract_json_str()`.
+- **RF characterization & A/B testing (`v1.2.0-rc1 -> v1.2.0`)**:
+  - Controlled RF sweeps on the aluminum-housed desk knob showed `0.0%` 1400B
+    ICMP loss at `tx_power` `78/80` vs `20–87%` loss below `72`, and a sharp
+    packet-size effect under idle ping. An experimental `MSS=640` + `tos=0xA0`
+    (`AC_VI`) HTTP test over a 10-min HomeView soak doubled AirPlay TX retries
+    (`2,476`) and driver rejects (`2,739`) and quadrupled NACKs (`402`), so HTTP
+    was reverted to `16 × 1436 = 22,976 B` with `tos=0` while retaining all
+    other `v1.2.0` fixes.
+- **Live multi-speaker verification on final `v1.2.0` (`app0`)**:
+  - **Workshop (HomePod)** 5-min soak (`305.8s`, vol `8`): stayed on primary Ch 1
+    AP (`0` failovers, `0` Wi-Fi reconnects, `127` driver rejects,
+    `pin_halted_ip=""`), with 1 clean `HKP=4` auto-recovery after a 20s RF fade
+    (post-recovery `0` retries, `16 ms` max gap, `min_free_heap` `34,640 B`).
+  - **HomeView** 5-min soak (`313.6s`, vol `8`): `0` disconnects, `0`
+    failovers, `0` Wi-Fi reconnects, `0` socket rejects, `479` TX retries, `503`
+    driver rejects, `84` NACKs, `211 ms` max gap, `feedback_ok=146/0`,
+    `min_free_heap=34,640 B` (`9` HTTP mirror stalls / `10` underruns from desk
+    2.4 GHz fading).
+  - **Interactive control + speaker-switch + WhiteCap pass**: Verified preset
+    switches (`0->2->4->0`), low-volume steps (`6->10->8`), pause/resume (with
+    live `HKP=4` transient timeout recovery and same-channel failover rejection),
+    `HomeView <-> Workshop` switching (`10s` steady each), and 30s WhiteCap
+    toggling (`free_heap=91,220 B`, cleanly paused afterwards).
+  - Clean `pio run` build and all 5 host test suites passed before pushing to
+    `main`.

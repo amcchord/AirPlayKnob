@@ -48,3 +48,64 @@ inline bool discovery_must_wait(bool playing, bool native_only, bool selected_ne
     return playing && !selected_needs_ip &&
            (raop_connected || connecting || (!native_only && !initial_scan));
 }
+
+inline int score_wifi_ap_candidate(int rssi, int channel, int penalty,
+                                   bool is_pref_bssid, int unique_aci_neighbors) {
+    int score = rssi;
+    if (channel == 1 || channel == 6 || channel == 11) {
+        score += 15;
+    } else {
+        score -= 15;
+    }
+    int aci_penalty = unique_aci_neighbors * 2;
+    if (aci_penalty > 12) aci_penalty = 12;
+    score -= aci_penalty;
+    score -= penalty;
+    if (is_pref_bssid && penalty == 0 && rssi >= -68) {
+        score += 5;
+    }
+    return score;
+}
+
+enum class Ap2TransientFailAction {
+    RetryLater,
+    FallbackHkp3,
+    PromptPin,
+    ShowAirPlayLocked,
+};
+
+inline Ap2TransientFailAction ap2_after_hkp4_failure(int hkp4_status, bool hkp4_auth_rejected) {
+    if (hkp4_status == 0 && !hkp4_auth_rejected) {
+        return Ap2TransientFailAction::RetryLater;
+    }
+    return Ap2TransientFailAction::FallbackHkp3;
+}
+
+inline Ap2TransientFailAction ap2_after_hkp3_failure(int hkp4_status, bool hkp4_auth_rejected,
+                                                     int hkp3_status, bool hkp3_auth_rejected) {
+    if (hkp4_status == 403 && hkp3_status == 403) {
+        return Ap2TransientFailAction::ShowAirPlayLocked;
+    }
+    if (hkp3_status == 0 && !hkp3_auth_rejected) {
+        return Ap2TransientFailAction::RetryLater;
+    }
+    if (hkp4_auth_rejected && hkp3_auth_rejected) {
+        return Ap2TransientFailAction::PromptPin;
+    }
+    if (hkp4_status == 470 || hkp3_status == 470 || hkp4_status == 401 || hkp3_status == 401) {
+        return Ap2TransientFailAction::PromptPin;
+    }
+    return Ap2TransientFailAction::RetryLater;
+}
+
+inline bool wifi_failover_candidate_allowed(int cand_rssi, int cand_ch,
+                                            int cur_rssi, int cur_ch, uint8_t cur_strikes) {
+    if (cand_rssi < -70) return false;
+    if (cur_ch > 0 && cand_ch == cur_ch && cand_rssi < (cur_rssi - 3) && cur_strikes < 4) {
+        return false;
+    }
+    if (cur_rssi >= -65 && cur_strikes < 3 && (cand_rssi < -68 || cand_rssi < (cur_rssi - 5))) {
+        return false;
+    }
+    return true;
+}

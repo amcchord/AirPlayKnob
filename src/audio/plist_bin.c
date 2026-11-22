@@ -14,6 +14,33 @@
 
 #include "plist_bin.h"
 
+#ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
+static void *plb_malloc(size_t sz) {
+	void *p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	return p ? p : malloc(sz);
+}
+static void *plb_calloc(size_t n, size_t sz) {
+	void *p = heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	return p ? p : calloc(n, sz);
+}
+static void *plb_realloc(void *ptr, size_t sz) {
+	void *p = heap_caps_realloc(ptr, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	return p ? p : realloc(ptr, sz);
+}
+static char *plb_strdup(const char *s) {
+	size_t l = strlen(s) + 1;
+	char *p = (char *)plb_malloc(l);
+	if (p) memcpy(p, s, l);
+	return p;
+}
+#else
+#define plb_malloc malloc
+#define plb_calloc calloc
+#define plb_realloc realloc
+#define plb_strdup strdup
+#endif
+
 #define PLB_MAX_DEPTH	16
 #define PLB_MAX_OBJECTS	100000
 
@@ -21,7 +48,7 @@
 /* tree building                                                              */
 /*----------------------------------------------------------------------------*/
 static plb_t *plb_new(plb_type_t type) {
-	plb_t *n = calloc(1, sizeof(plb_t));
+	plb_t *n = plb_calloc(1, sizeof(plb_t));
 	if (n) n->type = type;
 	return n;
 }
@@ -31,7 +58,7 @@ plb_t *plb_array(void) { return plb_new(PLB_ARRAY); }
 
 plb_t *plb_string(const char *s) {
 	plb_t *n = plb_new(PLB_STRING);
-	if (n) n->s = strdup(s ? s : "");
+	if (n) n->s = plb_strdup(s ? s : "");
 	return n;
 }
 
@@ -50,8 +77,8 @@ plb_t *plb_bool(bool v) {
 plb_t *plb_data(const uint8_t *d, size_t len) {
 	plb_t *n = plb_new(PLB_DATA);
 	if (n) {
-		n->data = malloc(len ? len : 1);
-		if (len) memcpy(n->data, d, len);
+		n->data = plb_malloc(len ? len : 1);
+		if (n->data && len) memcpy(n->data, d, len);
 		n->len = len;
 	}
 	return n;
@@ -83,7 +110,7 @@ plb_t *plb_dict_set(plb_t *dict, const char *key, plb_t *value) {
 		}
 	}
 
-	value->key = strdup(key);
+	value->key = plb_strdup(key);
 	plb_append(dict, value);
 	return dict;
 }
@@ -157,7 +184,7 @@ static bool wb_put(wbuf_t *w, const void *data, size_t n) {
 	if (w->len + n > w->cap) {
 		size_t cap = w->cap ? w->cap * 2 : 256;
 		while (cap < w->len + n) cap *= 2;
-		uint8_t *tmp = realloc(w->buf, cap);
+		uint8_t *tmp = plb_realloc(w->buf, cap);
 		if (!tmp) return false;
 		w->buf = tmp;
 		w->cap = cap;
@@ -261,7 +288,8 @@ static void wb_string(wbuf_t *w, const char *s) {
 	}
 
 	// UTF-8 to UTF-16BE
-	u = malloc((n + 1) * 2 * sizeof(uint16_t));
+	u = plb_malloc((n + 1) * 2 * sizeof(uint16_t));
+	if (!u) return;
 	for (size_t i = 0; i < n;) {
 		uint8_t c = s[i];
 		uint32_t cp;
@@ -337,8 +365,8 @@ uint8_t *plb_encode(const plb_t *root, size_t *len) {
 	if (!root) return NULL;
 
 	nobj = plb_count_objects(root);
-	objs = calloc(nobj, sizeof(plb_obj_t));
-	offsets = calloc(nobj, sizeof(uint64_t));
+	objs = plb_calloc(nobj, sizeof(plb_obj_t));
+	offsets = plb_calloc(nobj, sizeof(uint64_t));
 	if (!objs || !offsets) {
 		free(objs);
 		free(offsets);
@@ -467,14 +495,18 @@ static plb_t *rd_object(rctx_t *c, uint64_t idx, int depth) {
 		case 0x5:
 			if (!rd_count(c, &pos, low, &count) || count > c->len || pos + count > c->len) return NULL;
 			n = plb_new(PLB_STRING);
-			n->s = malloc(count + 1);
+			if (!n) return NULL;
+			n->s = plb_malloc(count + 1);
+			if (!n->s) { plb_free(n); return NULL; }
 			memcpy(n->s, c->buf + pos, count);
 			n->s[count] = '\0';
 			return n;
 		case 0x6: {
 			if (!rd_count(c, &pos, low, &count) || count > c->len || pos + count * 2 > c->len) return NULL;
 			n = plb_new(PLB_STRING);
-			n->s = malloc(count * 3 + 1);
+			if (!n) return NULL;
+			n->s = plb_malloc(count * 3 + 1);
+			if (!n->s) { plb_free(n); return NULL; }
 			size_t o = 0;
 			for (uint64_t i = 0; i < count; i++) {
 				uint32_t cp = rd_be(c->buf + pos + 2 * i, 2);

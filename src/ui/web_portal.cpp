@@ -1,19 +1,23 @@
 #include "web_portal.h"
 #include "app_state.h"
+#include "log_ring.h"
 #include "knob_ui.h"
 #include "bsp/lcd_bsp.h"
 #include "bsp/cst816.h"
 #include "bsp/lcd_config.h"
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <Update.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
+#include <stdarg.h>
 #include "network_diagnostics.h"
 #include "artwork_fetcher.h"
 #include "audio_buffer_config.h"
+#include "bsp/lcd_bl_pwm_bsp.h"
 
 static WebServer s_server(80);
 
@@ -224,8 +228,8 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
         <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:8px;">
           <div style="display:flex;justify-content:space-between;"><span>Battery & Power:</span><strong id="telBatt" style="color:#10b981;">—</strong></div>
           <div style="display:flex;justify-content:space-between;"><span>Wi-Fi Negotiated Link:</span><strong id="telWifi" style="color:#10b981;">—</strong></div>
-          <div style="display:flex;justify-content:space-between;"><span>PCM Ringbuffer (2 MB PSRAM):</span><strong id="telPcm" style="color:#f8fafc;">—</strong></div>
-          <div style="display:flex;justify-content:space-between;"><span>MP3 Stream Buffer (64 KB):</span><strong id="telMp3" style="color:#38bdf8;">—</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span>PCM Ringbuffer (512 KB PSRAM):</span><strong id="telPcm" style="color:#f8fafc;">—</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span>MP3 Stream Buffer (256 KB):</span><strong id="telMp3" style="color:#38bdf8;">—</strong></div>
           <div style="display:flex;justify-content:space-between;"><span>Speaker output:</span><strong id="telRaop" style="color:#f8fafc;">—</strong></div>
         </div>
       </div>
@@ -589,10 +593,20 @@ static bool extract_json_bool(const String &body, const char *key, bool *found) 
 }
 
 static String extract_json_str(const String &body, const char *key) {
-    String pat = String("\"") + key + "\":\"";
+    String pat = String("\"") + key + "\":";
     int idx = body.indexOf(pat);
     if (idx < 0) return "";
     idx += pat.length();
+    while (idx < (int)body.length()) {
+        char w = body[idx];
+        if (w == ' ' || w == '\t' || w == '\r' || w == '\n') {
+            idx++;
+        } else {
+            break;
+        }
+    }
+    if (idx >= (int)body.length() || body[idx] != '"') return "";
+    idx++;
     String out = "";
     while (idx < (int)body.length()) {
         char c = body[idx++];
@@ -605,6 +619,22 @@ static String extract_json_str(const String &body, const char *key) {
         }
     }
     return out;
+}
+
+static void json_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (!buf || !pos || *pos >= cap) return;
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, args);
+    va_end(args);
+    if (n > 0) {
+        size_t add = (size_t)n;
+        if (*pos + add >= cap) {
+            *pos = cap - 1;
+        } else {
+            *pos += add;
+        }
+    }
 }
 
 static void handle_root() {
@@ -620,146 +650,216 @@ static void handle_status() {
     }
     const auto driver = network_tx_snapshot();
     const auto art = artwork_diagnostics();
-    String json;
-    json.reserve(6144);
 
-    if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        char esc1[160], esc2[160], esc3[280];
-        json += "{";
-        json += "\"build\":\"" AIRPLAYKNOB_BUILD_ID "\",";
-        json += "\"running_partition\":\""; json += esp_ota_get_running_partition()->label; json += "\",";
-        json += "\"uptime_ms\":"; json += String(millis()); json += ",";
-        json += "\"reset_reason\":"; json += String((int)esp_reset_reason()); json += ",";
-        json += "\"free_heap\":"; json += String(ESP.getFreeHeap()); json += ",";
-        json += "\"min_free_heap\":"; json += String(ESP.getMinFreeHeap()); json += ",";
-        json += "\"driver_tx_submitted\":"; json += String(driver.submitted); json += ",";
-        json += "\"driver_tx_accepted\":"; json += String(driver.accepted); json += ",";
-        json += "\"driver_tx_rejected\":"; json += String(driver.rejected); json += ",";
-        json += "\"driver_tx_last_error\":"; json += String(driver.last_error); json += ",";
-        json += "\"mdns_tx_submitted\":"; json += String(driver.mdns_submitted); json += ",";
-        json += "\"mdns_tx_rejected\":"; json += String(driver.mdns_rejected); json += ",";
-        json += "\"speaker_scan_count\":"; json += String(g_app.speaker_scan_count); json += ",";
-        json += "\"speaker_scan_last_ms\":"; json += String(g_app.speaker_scan_last_ms); json += ",";
-        json += "\"raop_tx_accepted\":"; json += String(g_app.raop_tx_accepted); json += ",";
-        json += "\"raop_tx_rejected\":"; json += String(g_app.raop_tx_rejected); json += ",";
-        json += "\"raop_tx_retries\":"; json += String(g_app.raop_tx_retries); json += ",";
-        json += "\"raop_tx_last_error\":"; json += String(g_app.raop_tx_last_error); json += ",";
-        json += "\"raop_repair_rejected\":"; json += String(g_app.raop_repair_rejected); json += ",";
-        json += "\"raop_repair_pending\":"; json += String(g_app.raop_repair_pending); json += ",";
-        json += "\"artwork_kind\":"; json += String(art.kind); json += ",";
-        json += "\"artwork_seq\":"; json += String(artwork_get_seq()); json += ",";
-        json += "\"artwork_jpeg_seq\":"; json += String(artwork_get_jpeg_seq()); json += ",";
-        json += "\"artwork_attempts\":"; json += String(art.attempts); json += ",";
-        json += "\"artwork_failures\":"; json += String(art.failures); json += ",";
-        json += "\"artwork_http_status\":"; json += String(art.http_status); json += ",";
-        json += "\"artwork_decode_error\":"; json += String(art.decode_error); json += ",";
-        json += "\"artwork_tls_psram_allocations\":"; json += String(art.tls_psram_allocations); json += ",";
-        json += "\"largest_internal_block\":"; json += String(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)); json += ",";
-        json += "\"speaker_scan_deferred\":"; json += g_app.speaker_scan_deferred ? "true," : "false,";
-        json += "\"wifi_scan_deferred\":"; json += g_app.wifi_scan_deferred ? "true," : "false,";
-        json += "\"speaker_scanning\":"; json += g_app.speaker_scanning ? "true," : "false,";
-        json += "\"wifi_scanning\":"; json += g_app.wifi_scanning ? "true," : "false,";
-        json += "\"wifi_scan_done_seq\":"; json += String(g_app.wifi_scan_done_seq); json += ",";
-        json += "\"ui_heap_free\":"; json += have_ui_mem ? String(ui_mem.free_size) : "null"; json += ",";
-        json += "\"ui_heap_max_used\":"; json += have_ui_mem ? String(ui_mem.max_used) : "null"; json += ",";
-        json += "\"tab\":"; json += String(knob_ui_get_tab()); json += ",";
-        json += "\"playing\":"; json += (g_app.playing ? "true" : "false"); json += ",";
-        json += "\"whitecap_active\":"; json += (g_app.whitecap_active ? "true" : "false"); json += ",";
-        json += "\"volume\":"; json += String(g_app.volume); json += ",";
-        json += "\"current_preset\":"; json += String(g_app.current_preset); json += ",";
-        json += "\"current_speaker\":"; json += String(g_app.current_speaker); json += ",";
-        json += "\"knob_mode\":"; json += String((int)g_app.knob_mode); json += ",";
-        json += "\"also_local_dac\":"; json += (g_app.also_local_dac ? "true" : "false"); json += ",";
-        json += "\"prefer_sonos_native\":"; json += (g_app.prefer_sonos_native ? "true" : "false"); json += ",";
-        json_escape(g_app.track_title, esc1, sizeof(esc1));
-        json_escape(g_app.status_text, esc2, sizeof(esc2));
-        json_escape(g_app.artwork_url, esc3, sizeof(esc3));
-        json += "\"track_title\":\""; json += esc1; json += "\",";
-        json += "\"status_text\":\""; json += esc2; json += "\",";
-        json += "\"artwork_url\":\""; json += esc3; json += "\",";
-        json_escape(g_app.wifi_ssid, esc1, sizeof(esc1));
-        json += "\"wifi_ssid\":\""; json += esc1; json += "\",";
-        json += "\"wifi_ip\":\""; json += g_app.wifi_ip; json += "\",";
-        json += "\"wifi_rssi\":"; json += String(g_app.wifi_rssi); json += ",";
-        json += "\"wifi_speed_mbps\":"; json += String(g_app.wifi_speed_mbps); json += ",";
-        json_escape(g_app.wifi_phy_mode, esc1, sizeof(esc1));
-        json += "\"wifi_phy_mode\":\""; json += esc1; json += "\",";
-        json += "\"wifi_channel\":"; json += String(g_app.wifi_channel); json += ",";
-        json += "\"wifi_bssid\":\""; json += g_app.wifi_bssid; json += "\",";
-        json += "\"pcm_capacity_bytes\":"; json += String(AudioBuffer::PCM_BYTES); json += ",";
-        json += "\"pcm_capacity_kb\":"; json += String(AudioBuffer::PCM_KIB); json += ",";
-        json += "\"pcm_capacity_ms\":"; json += String(AudioBuffer::PCM_USABLE_MS); json += ",";
-        json += "\"mp3_capacity_bytes\":"; json += String(AudioBuffer::MP3_BYTES); json += ",";
-        json += "\"free_psram\":"; json += String(ESP.getFreePsram()); json += ",";
-        json += "\"pcm_start_ms\":"; json += String(AudioBuffer::START_PCM_MS); json += ",";
-        json += "\"artwork_start_pcm_ms\":"; json += String(AudioBuffer::ARTWORK_START_PCM_MS); json += ",";
-        json += "\"artwork_start_mp3_bytes\":"; json += String(AudioBuffer::ARTWORK_START_MP3_BYTES); json += ",";
-        json += "\"raop_max_audio_gap_ms\":"; json += String(g_app.raop_max_audio_gap_ms); json += ",";
-        json += "\"raop_audio_gap_events\":"; json += String(g_app.raop_audio_gap_events); json += ",";
-        json += "\"raop_max_control_write_ms\":"; json += String(g_app.raop_max_control_write_ms); json += ",";
-        json += "\"pcm_buf_ms\":"; json += String(g_app.pcm_buf_ms); json += ",";
-        json += "\"pcm_buf_kb\":"; json += String(g_app.pcm_buf_kb); json += ",";
-        json += "\"mp3_buf_bytes\":"; json += String(g_app.mp3_buf_bytes); json += ",";
-        json += "\"bitrate_kbps\":"; json += String(g_app.bitrate_kbps); json += ",";
-        json += "\"stream_underruns\":"; json += String(g_app.stream_underruns); json += ",";
-        json += "\"raop_connected\":"; json += (g_app.raop_connected ? "true" : "false"); json += ",";
-        json += "\"raop_is_ap2\":"; json += (g_app.raop_is_ap2 ? "true" : "false"); json += ",";
-        json += "\"sonos_native\":"; json += (g_app.sonos_native ? "true" : "false"); json += ",";
-        json += "\"sonos_radio_selected\":"; json += (g_app.sonos_radio_selected ? "true" : "false"); json += ",";
-        json += "\"local_monitor\":"; json += (g_app.also_local_dac || g_app.whitecap_active) ? "true" : "false"; json += ",";
-        json += "\"raop_pkts_sent\":"; json += String(g_app.raop_pkts_sent); json += ",";
-        json += "\"raop_ntp_replies\":"; json += String(g_app.raop_ntp_replies); json += ",";
-        json += "\"raop_retransmits\":"; json += String(g_app.raop_retransmits); json += ",";
-        json += "\"pin_prompt_active\":"; json += (g_app.pin_prompt_active ? "true" : "false"); json += ",";
-        json_escape(g_app.pin_speaker_name, esc1, sizeof(esc1));
-        json += "\"pin_speaker_name\":\""; json += esc1; json += "\",";
-        json += "\"battery_valid\":"; json += (g_app.battery.valid ? "true" : "false"); json += ",";
-        json += "\"battery_present\":"; json += (g_app.battery.battery_present ? "true" : "false"); json += ",";
-        json += "\"battery_usb_present\":"; json += (g_app.battery.usb_present ? "true" : "false"); json += ",";
-        json += "\"battery_usb_host\":"; json += (g_app.battery.usb_host ? "true" : "false"); json += ",";
-        json += "\"battery_charging\":"; json += (g_app.battery.charging ? "true" : "false"); json += ",";
-        json += "\"battery_charged\":"; json += (g_app.battery.charged ? "true" : "false"); json += ",";
-        json += "\"battery_low\":"; json += (g_app.battery.low_battery ? "true" : "false"); json += ",";
-        json += "\"battery_critical\":"; json += (g_app.battery.critical_battery ? "true" : "false"); json += ",";
-        json += "\"battery_pct\":"; json += String(g_app.battery.percent); json += ",";
-        json += "\"battery_mv\":"; json += String(g_app.battery.voltage_mv); json += ",";
-        json += "\"battery_raw_mv\":"; json += String(g_app.battery.raw_mv); json += ",";
-        json += "\"battery_raw_adc\":"; json += String(g_app.battery.raw_adc); json += ",";
-        json += "\"battery_slope_mv_min\":"; json += String(g_app.battery.slope_mv_per_min); json += ",";
-        json += "\"battery_state\":\""; json += battery_state_slug(g_app.battery.state); json += "\",";
-        json += "\"battery_state_text\":\""; json += battery_state_label(g_app.battery.state); json += "\",";
-
-        json += "\"presets\":[";
-        for (int i = 0; i < g_app.preset_count; i++) {
-            if (i > 0) json += ",";
-            json_escape(g_app.presets[i].name, esc1, sizeof(esc1));
-            json_escape(g_app.presets[i].genre, esc2, sizeof(esc2));
-            json_escape(g_app.presets[i].url, esc3, sizeof(esc3));
-            json += "{\"name\":\""; json += esc1;
-            json += "\",\"genre\":\""; json += esc2;
-            json += "\",\"url\":\""; json += esc3;
-            json += "\",\"color\":"; json += String(g_app.presets[i].color);
-            json += "}";
-        }
-        json += "],\"speakers\":[";
-        for (int i = 0; i < g_app.speaker_count; i++) {
-            if (i > 0) json += ",";
-            json_escape(g_app.speakers[i].name, esc1, sizeof(esc1));
-            json_escape(g_app.speakers[i].am, esc2, sizeof(esc2));
-            json += "{\"name\":\""; json += esc1;
-            json += "\",\"ip\":\""; json += g_app.speakers[i].ip;
-            json += "\",\"port\":"; json += String(g_app.speakers[i].port);
-            json += ",\"am\":\""; json += esc2;
-            json += "\",\"is_local_dac\":"; json += (g_app.speakers[i].is_local_dac ? "true" : "false");
-            json += ",\"is_ap2\":"; json += (g_app.speakers[i].is_ap2 ? "true" : "false");
-            json += "}";
-        }
-        json += "]}";
-        xSemaphoreGive(g_app.mutex);
-    } else {
-        json = "{\"error\":\"busy\"}";
+    AppState *snap = (AppState *)heap_caps_malloc(sizeof(AppState), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!snap) snap = (AppState *)malloc(sizeof(AppState));
+    const size_t json_cap = 24576;
+    char *json = (char *)heap_caps_malloc(json_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!json) json = (char *)malloc(json_cap);
+    if (!snap || !json) {
+        free(snap);
+        free(json);
+        s_server.send(500, "application/json", "{\"error\":\"oom\"}");
+        return;
     }
-    s_server.send(200, "application/json", json);
+
+    bool got_lock = false;
+    if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        memcpy(snap, &g_app, sizeof(AppState));
+        xSemaphoreGive(g_app.mutex);
+        got_lock = true;
+    }
+
+    if (!got_lock) {
+        free(snap);
+        free(json);
+        s_server.send(503, "application/json", "{\"error\":\"busy\"}");
+        return;
+    }
+
+    const esp_partition_t *part = esp_ota_get_running_partition();
+    const char *part_label = part ? part->label : "?";
+    uint32_t log_seq = log_ring_latest_seq();
+    int cur_tab = knob_ui_get_tab();
+    size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    size_t pos = 0;
+    char esc1[160], esc2[160], esc3[280];
+    char ui_free_str[24] = "null", ui_max_str[24] = "null";
+    if (have_ui_mem) {
+        snprintf(ui_free_str, sizeof(ui_free_str), "%lu", (unsigned long)ui_mem.free_size);
+        snprintf(ui_max_str, sizeof(ui_max_str), "%lu", (unsigned long)ui_mem.max_used);
+    }
+
+    json_appendf(json, json_cap, &pos,
+        "{\"build\":\"%s\",\"running_partition\":\"%s\",\"uptime_ms\":%lu,\"reset_reason\":%d,"
+        "\"free_heap\":%lu,\"min_free_heap\":%lu,"
+        "\"driver_tx_submitted\":%lu,\"driver_tx_accepted\":%lu,\"driver_tx_rejected\":%lu,\"driver_tx_last_error\":%ld,"
+        "\"mdns_tx_submitted\":%lu,\"mdns_tx_rejected\":%lu,"
+        "\"speaker_scan_count\":%lu,\"speaker_scan_last_ms\":%lu,"
+        "\"raop_tx_accepted\":%lu,\"raop_tx_rejected\":%lu,\"raop_tx_retries\":%lu,\"raop_tx_last_error\":%d,"
+        "\"raop_repair_rejected\":%lu,\"raop_repair_pending\":%lu,"
+        "\"artwork_kind\":%d,\"artwork_seq\":%lu,\"artwork_jpeg_seq\":%lu,\"artwork_attempts\":%lu,"
+        "\"artwork_failures\":%lu,\"artwork_http_status\":%d,\"artwork_decode_error\":%d,"
+        "\"artwork_tls_psram_allocations\":%lu,\"largest_internal_block\":%lu,"
+        "\"speaker_scan_deferred\":%s,\"wifi_scan_deferred\":%s,\"speaker_scanning\":%s,\"wifi_scanning\":%s,"
+        "\"wifi_scan_done_seq\":%lu,\"ui_heap_free\":%s,\"ui_heap_max_used\":%s,\"tab\":%d,"
+        "\"playing\":%s,\"whitecap_active\":%s,\"volume\":%d,\"current_preset\":%d,\"current_speaker\":%d,"
+        "\"knob_mode\":%d,\"also_local_dac\":%s,\"prefer_sonos_native\":%s,",
+        AIRPLAYKNOB_BUILD_ID, part_label, (unsigned long)millis(), (int)esp_reset_reason(),
+        (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
+        (unsigned long)driver.submitted, (unsigned long)driver.accepted, (unsigned long)driver.rejected, (long)driver.last_error,
+        (unsigned long)driver.mdns_submitted, (unsigned long)driver.mdns_rejected,
+        (unsigned long)snap->speaker_scan_count, (unsigned long)snap->speaker_scan_last_ms,
+        (unsigned long)snap->raop_tx_accepted, (unsigned long)snap->raop_tx_rejected,
+        (unsigned long)snap->raop_tx_retries, snap->raop_tx_last_error,
+        (unsigned long)snap->raop_repair_rejected, (unsigned long)snap->raop_repair_pending,
+        (int)art.kind, (unsigned long)artwork_get_seq(), (unsigned long)artwork_get_jpeg_seq(), (unsigned long)art.attempts,
+        (unsigned long)art.failures, (int)art.http_status, (int)art.decode_error,
+        (unsigned long)art.tls_psram_allocations, (unsigned long)largest_int,
+        snap->speaker_scan_deferred ? "true" : "false", snap->wifi_scan_deferred ? "true" : "false",
+        snap->speaker_scanning ? "true" : "false", snap->wifi_scanning ? "true" : "false",
+        (unsigned long)snap->wifi_scan_done_seq, ui_free_str, ui_max_str, cur_tab,
+        snap->playing ? "true" : "false", snap->whitecap_active ? "true" : "false",
+        snap->volume, snap->current_preset, snap->current_speaker,
+        (int)snap->knob_mode, snap->also_local_dac ? "true" : "false", snap->prefer_sonos_native ? "true" : "false");
+
+    json_escape(snap->track_title, esc1, sizeof(esc1));
+    json_escape(snap->status_text, esc2, sizeof(esc2));
+    json_escape(snap->artwork_url, esc3, sizeof(esc3));
+    json_appendf(json, json_cap, &pos,
+        "\"track_title\":\"%s\",\"status_text\":\"%s\",\"artwork_url\":\"%s\",",
+        esc1, esc2, esc3);
+
+    json_escape(snap->wifi_ssid, esc1, sizeof(esc1));
+    json_escape(snap->wifi_phy_mode, esc2, sizeof(esc2));
+    int8_t tx_qdbm = 0;
+    esp_wifi_get_max_tx_power(&tx_qdbm);
+    wifi_ps_type_t ps_mode = WIFI_PS_NONE;
+    esp_wifi_get_ps(&ps_mode);
+    uint8_t proto_mask = 0;
+    esp_wifi_get_protocol(WIFI_IF_STA, &proto_mask);
+    json_appendf(json, json_cap, &pos,
+        "\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\",\"wifi_rssi\":%ld,\"wifi_speed_mbps\":%d,"
+        "\"wifi_phy_mode\":\"%s\",\"wifi_channel\":%u,\"wifi_bssid\":\"%s\","
+        "\"wifi_tx_power_qdbm\":%d,\"wifi_ps_mode\":%d,\"wifi_protocol_mask\":%u,"
+        "\"lcd_fps\":%lu,\"lcd_paused\":%s,",
+        esc1, snap->wifi_ip, (long)snap->wifi_rssi, snap->wifi_speed_mbps,
+        esc2, (unsigned)snap->wifi_channel, snap->wifi_bssid,
+        (int)tx_qdbm, (int)ps_mode, (unsigned)proto_mask,
+        (unsigned long)bsp_get_fps(), bsp_lcd_is_paused() ? "true" : "false");
+
+    json_appendf(json, json_cap, &pos,
+        "\"pcm_capacity_bytes\":%lu,\"pcm_capacity_kb\":%lu,\"pcm_capacity_ms\":%lu,"
+        "\"mp3_capacity_bytes\":%lu,\"free_psram\":%lu,\"pcm_start_ms\":%lu,"
+        "\"artwork_start_pcm_ms\":%lu,\"artwork_start_mp3_bytes\":%lu,"
+        "\"raop_max_audio_gap_ms\":%lu,\"raop_audio_gap_events\":%lu,\"raop_max_control_write_ms\":%lu,"
+        "\"pcm_buf_ms\":%lu,\"pcm_buf_kb\":%lu,\"mp3_buf_bytes\":%lu,\"bitrate_kbps\":%d,\"stream_underruns\":%lu,"
+        "\"raop_connected\":%s,\"raop_is_ap2\":%s,\"sonos_native\":%s,\"sonos_radio_selected\":%s,\"local_monitor\":%s,"
+        "\"raop_pkts_sent\":%lu,\"raop_ntp_replies\":%lu,\"raop_retransmits\":%lu,",
+        (unsigned long)AudioBuffer::PCM_BYTES, (unsigned long)AudioBuffer::PCM_KIB, (unsigned long)AudioBuffer::PCM_USABLE_MS,
+        (unsigned long)AudioBuffer::MP3_BYTES, (unsigned long)ESP.getFreePsram(), (unsigned long)AudioBuffer::START_PCM_MS,
+        (unsigned long)AudioBuffer::ARTWORK_START_PCM_MS, (unsigned long)AudioBuffer::ARTWORK_START_MP3_BYTES,
+        (unsigned long)snap->raop_max_audio_gap_ms, (unsigned long)snap->raop_audio_gap_events, (unsigned long)snap->raop_max_control_write_ms,
+        (unsigned long)snap->pcm_buf_ms, (unsigned long)snap->pcm_buf_kb, (unsigned long)snap->mp3_buf_bytes,
+        snap->bitrate_kbps, (unsigned long)snap->stream_underruns,
+        snap->raop_connected ? "true" : "false", snap->raop_is_ap2 ? "true" : "false",
+        snap->sonos_native ? "true" : "false", snap->sonos_radio_selected ? "true" : "false",
+        (snap->also_local_dac || snap->whitecap_active) ? "true" : "false",
+        (unsigned long)snap->raop_pkts_sent, (unsigned long)snap->raop_ntp_replies, (unsigned long)snap->raop_retransmits);
+
+    json_escape(snap->pin_speaker_name, esc1, sizeof(esc1));
+    json_escape(snap->raop_last_disconnect_reason, esc2, sizeof(esc2));
+    json_escape(snap->radio_mirror, esc3, sizeof(esc3));
+    json_appendf(json, json_cap, &pos,
+        "\"pin_prompt_active\":%s,\"pin_speaker_name\":\"%s\",\"pin_halted_ip\":\"%s\",\"log_seq\":%lu,"
+        "\"raop_connect_count\":%lu,\"raop_disconnect_count\":%lu,\"raop_last_disconnect_reason\":\"%s\","
+        "\"raop_feedback_ok\":%lu,\"raop_feedback_err\":%lu,\"raop_ntp_errors\":%lu,\"raop_sync_sent\":%lu,"
+        "\"raop_resync_count\":%lu,\"raop_head_lag_ms\":%ld,\"raop_nack_requests\":%lu,"
+        "\"raop_nack_repeats\":%lu,\"raop_expired_repairs\":%lu,"
+        "\"wifi_reconnect_count\":%lu,\"wifi_bssid_failover_count\":%lu,"
+        "\"radio_reconnect_count\":%lu,\"radio_http_stall_count\":%lu,\"radio_mirror\":\"%s\",",
+        snap->pin_prompt_active ? "true" : "false", esc1, snap->pin_halted_ip, (unsigned long)log_seq,
+        (unsigned long)snap->raop_connect_count, (unsigned long)snap->raop_disconnect_count, esc2,
+        (unsigned long)snap->raop_feedback_ok, (unsigned long)snap->raop_feedback_err,
+        (unsigned long)snap->raop_ntp_errors, (unsigned long)snap->raop_sync_sent,
+        (unsigned long)snap->raop_resync_count, (long)snap->raop_head_lag_ms,
+        (unsigned long)snap->raop_nack_requests, (unsigned long)snap->raop_nack_repeats,
+        (unsigned long)snap->raop_expired_repairs,
+        (unsigned long)snap->wifi_reconnect_count, (unsigned long)snap->wifi_bssid_failover_count,
+        (unsigned long)snap->radio_reconnect_count, (unsigned long)snap->radio_http_stall_count, esc3);
+
+    json_appendf(json, json_cap, &pos,
+        "\"battery_valid\":%s,\"battery_present\":%s,\"battery_usb_present\":%s,\"battery_usb_host\":%s,"
+        "\"battery_charging\":%s,\"battery_charged\":%s,\"battery_low\":%s,\"battery_critical\":%s,"
+        "\"battery_pct\":%d,\"battery_mv\":%d,\"battery_raw_mv\":%d,\"battery_raw_adc\":%d,"
+        "\"battery_slope_mv_min\":%ld,\"battery_state\":\"%s\",\"battery_state_text\":\"%s\",",
+        snap->battery.valid ? "true" : "false", snap->battery.battery_present ? "true" : "false",
+        snap->battery.usb_present ? "true" : "false", snap->battery.usb_host ? "true" : "false",
+        snap->battery.charging ? "true" : "false", snap->battery.charged ? "true" : "false",
+        snap->battery.low_battery ? "true" : "false", snap->battery.critical_battery ? "true" : "false",
+        (int)snap->battery.percent, (int)snap->battery.voltage_mv, (int)snap->battery.raw_mv,
+        (int)snap->battery.raw_adc, (long)snap->battery.slope_mv_per_min,
+        battery_state_slug(snap->battery.state), battery_state_label(snap->battery.state));
+
+    json_appendf(json, json_cap, &pos, "\"presets\":[");
+    for (int i = 0; i < snap->preset_count && i < MAX_PRESETS; i++) {
+        json_escape(snap->presets[i].name, esc1, sizeof(esc1));
+        json_escape(snap->presets[i].genre, esc2, sizeof(esc2));
+        json_escape(snap->presets[i].url, esc3, sizeof(esc3));
+        json_appendf(json, json_cap, &pos,
+            "%s{\"name\":\"%s\",\"genre\":\"%s\",\"url\":\"%s\",\"color\":%lu}",
+            (i > 0) ? "," : "", esc1, esc2, esc3, (unsigned long)snap->presets[i].color);
+    }
+    json_appendf(json, json_cap, &pos, "],\"speakers\":[");
+    for (int i = 0; i < snap->speaker_count && i < MAX_SPEAKERS; i++) {
+        json_escape(snap->speakers[i].name, esc1, sizeof(esc1));
+        json_escape(snap->speakers[i].am, esc2, sizeof(esc2));
+        json_appendf(json, json_cap, &pos,
+            "%s{\"name\":\"%s\",\"ip\":\"%s\",\"port\":%u,\"am\":\"%s\",\"is_local_dac\":%s,\"is_ap2\":%s}",
+            (i > 0) ? "," : "", esc1, snap->speakers[i].ip, (unsigned)snap->speakers[i].port,
+            esc2, snap->speakers[i].is_local_dac ? "true" : "false", snap->speakers[i].is_ap2 ? "true" : "false");
+    }
+    json_appendf(json, json_cap, &pos, "]}");
+
+    s_server.sendHeader("Cache-Control", "no-store");
+    s_server.setContentLength(pos);
+    s_server.send(200, "application/json", "");
+    for (size_t off = 0; off < pos; ) {
+        size_t chunk = (pos - off > 2048) ? 2048 : (pos - off);
+        s_server.sendContent(json + off, chunk);
+        off += chunk;
+    }
+    free(snap);
+    free(json);
+}
+
+static void handle_logs() {
+    uint32_t since = 0;
+    if (s_server.hasArg("since")) {
+        since = (uint32_t)strtoul(s_server.arg("since").c_str(), NULL, 10);
+    }
+    const size_t cap = 32768;
+    char *buf = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = (char *)malloc(cap);
+    if (!buf) {
+        s_server.send(500, "text/plain", "oom");
+        return;
+    }
+    uint32_t latest = 0;
+    size_t len = log_ring_copy(buf, cap, since, &latest);
+    char seq_hdr[16];
+    snprintf(seq_hdr, sizeof(seq_hdr), "%lu", (unsigned long)latest);
+    s_server.sendHeader("Cache-Control", "no-store");
+    s_server.sendHeader("X-Log-Seq", seq_hdr);
+    s_server.setContentLength(len);
+    s_server.send(200, "text/plain", "");
+    for (size_t off = 0; off < len; ) {
+        size_t chunk = (len - off > 2048) ? 2048 : (len - off);
+        s_server.sendContent(buf + off, chunk);
+        off += chunk;
+    }
+    free(buf);
 }
 
 static void handle_control() {
@@ -769,6 +869,23 @@ static void handle_control() {
     if (has_toggle) {
         haptic_play_effect(HAPTIC_SHARP_CLICK);
         app_toggle_play();
+    }
+    bool has_play = false;
+    bool play_val = extract_json_bool(body, "play", &has_play);
+    if (has_play) {
+        haptic_play_effect(HAPTIC_SHARP_CLICK);
+        if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            g_app.playing = play_val;
+            g_app.stream_reconfig_needed = true;
+            if (play_val) {
+                g_app.pin_halted_ip[0] = '\0';
+            } else if (g_app.pin_prompt_active) {
+                g_app.pin_cancelled = true;
+                g_app.pin_prompt_active = false;
+            }
+            xSemaphoreGive(g_app.mutex);
+        }
+        app_state_save_playback();
     }
     bool has_wc = false;
     extract_json_bool(body, "toggle_whitecap", &has_wc);
@@ -848,6 +965,53 @@ static void handle_control() {
     bool cancel_pin = false;
     if (extract_json_bool(body, "cancel_pin", &cancel_pin) && cancel_pin) {
         app_cancel_airplay_pin();
+    }
+    bool clear_logs = false;
+    if (extract_json_bool(body, "clear_logs", &clear_logs) && clear_logs) {
+        log_ring_clear();
+    }
+    int tx_pwr = extract_json_int(body, "wifi_tx_power", -1);
+    if (tx_pwr >= 8) {
+        app_set_wifi_tx_power_qdbm((int8_t)tx_pwr);
+    }
+    String proto_str = extract_json_str(body, "wifi_proto");
+    if (proto_str.length() > 0) {
+        uint8_t mask = 0;
+        if (proto_str.equalsIgnoreCase("bgn")) {
+            mask = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+        } else if (proto_str.equalsIgnoreCase("bg")) {
+            mask = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G;
+        } else if (proto_str.equalsIgnoreCase("g")) {
+            mask = WIFI_PROTOCOL_11G;
+        }
+        if (mask != 0) {
+            esp_err_t e = esp_wifi_set_protocol(WIFI_IF_STA, mask);
+            AK_LOG("[WIFI] Set protocol mask=0x%02x err=%d\n", (unsigned)mask, (int)e);
+        }
+    }
+    bool has_lcd_pause = false;
+    bool lcd_pause_val = extract_json_bool(body, "lcd_pause", &has_lcd_pause);
+    if (has_lcd_pause) {
+        bsp_lcd_set_paused(lcd_pause_val);
+        setUpdutySubdivide(lcd_pause_val ? LCD_PWM_MODE_0 : LCD_PWM_MODE_255);
+    }
+    bool do_reboot = false;
+    if (extract_json_bool(body, "reboot", &do_reboot) && do_reboot) {
+        app_state_flush_prefs_now();
+        s_server.send(200, "application/json", "{\"ok\":true}");
+        delay(200);
+        ESP.restart();
+        return;
+    }
+    String target_bssid = extract_json_str(body, "wifi_bssid");
+    bool has_reassoc = false;
+    bool reassoc_val = extract_json_bool(body, "wifi_reassoc", &has_reassoc);
+    if (target_bssid.length() > 0 || (has_reassoc && reassoc_val)) {
+        int target_ch = extract_json_int(body, "wifi_channel", 0);
+        s_server.send(200, "application/json", "{\"ok\":true}");
+        delay(150);
+        app_pin_wifi_bssid(target_bssid.c_str(), target_ch);
+        return;
     }
     s_server.send(200, "application/json", "{\"ok\":true}");
 }
@@ -974,38 +1138,109 @@ static void handle_wifi() {
 }
 
 static void handle_ota_done() {
-    bool ok = !Update.hasError();
+    bool ok = !Update.hasError() && Update.isFinished();
     s_server.sendHeader("Connection", "close");
     s_server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "FAIL");
-    delay(400);
-    ESP.restart();
+    if (ok) {
+        delay(400);
+        ESP.restart();
+    }
 }
 
 static void handle_ota_upload() {
     HTTPUpload &upload = s_server.upload();
     if (upload.status == UPLOAD_FILE_START) {
-        Serial.printf("[OTA] Web OTA Update Start: %s\n", upload.filename.c_str());
+        AK_LOG("[OTA] Web OTA Update Start: %s\n", upload.filename.c_str());
+        if (Update.isRunning()) {
+            Update.abort();
+        }
+        bool ok = Update.begin(UPDATE_SIZE_UNKNOWN);
+        if (!ok) {
+            AK_LOG("[OTA] Update.begin failed (err=%u)\n", (unsigned)Update.getError());
+        }
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            g_app.ota_in_progress = true;
+            g_app.ota_in_progress = ok;
             g_app.ota_progress_pct = 0;
             xSemaphoreGive(g_app.mutex);
         }
-        Update.begin(UPDATE_SIZE_UNKNOWN);
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-        Update.write(upload.buf, upload.currentSize);
-        if (Update.size() > 0) {
-            int pct = (int)((Update.progress() * 100) / Update.size());
-            if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                g_app.ota_progress_pct = pct;
-                xSemaphoreGive(g_app.mutex);
+        if (Update.isRunning()) {
+            Update.write(upload.buf, upload.currentSize);
+            if (Update.size() > 0) {
+                int pct = (int)((Update.progress() * 100) / Update.size());
+                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    g_app.ota_progress_pct = pct;
+                    xSemaphoreGive(g_app.mutex);
+                }
             }
         }
     } else if (upload.status == UPLOAD_FILE_END) {
         if (Update.end(true)) {
-            Serial.printf("[OTA] Web OTA Success: %u bytes\n", (unsigned)upload.totalSize);
+            AK_LOG("[OTA] Web OTA Success: %u bytes\n", (unsigned)upload.totalSize);
         } else {
+            AK_LOG("[OTA] Web OTA end failed (err=%u)\n", (unsigned)Update.getError());
             Update.printError(Serial);
         }
+        if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            g_app.ota_in_progress = false;
+            xSemaphoreGive(g_app.mutex);
+        }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        Update.abort();
+        AK_LOG("[OTA] Web OTA aborted\n");
+        if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            g_app.ota_in_progress = false;
+            xSemaphoreGive(g_app.mutex);
+        }
+    }
+}
+
+static void handle_ota_raw() {
+    HTTPRaw &raw = s_server.raw();
+    if (raw.status == RAW_START) {
+        AK_LOG("[OTA] Raw Web OTA Start\n");
+        if (Update.isRunning()) {
+            Update.abort();
+        }
+        int content_len = s_server.clientContentLength();
+        String md5 = s_server.header("X-Firmware-MD5");
+        bool ok = Update.begin(content_len > 0 ? (size_t)content_len : UPDATE_SIZE_UNKNOWN);
+        if (ok && md5.length() == 32) {
+            Update.setMD5(md5.c_str());
+        }
+        if (!ok) {
+            AK_LOG("[OTA] Raw Update.begin failed (err=%u)\n", (unsigned)Update.getError());
+        }
+        if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            g_app.ota_in_progress = ok;
+            g_app.ota_progress_pct = 0;
+            xSemaphoreGive(g_app.mutex);
+        }
+    } else if (raw.status == RAW_WRITE) {
+        if (Update.isRunning()) {
+            Update.write(raw.buf, raw.currentSize);
+            if (Update.size() > 0) {
+                int pct = (int)((Update.progress() * 100) / Update.size());
+                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    g_app.ota_progress_pct = pct;
+                    xSemaphoreGive(g_app.mutex);
+                }
+            }
+        }
+    } else if (raw.status == RAW_END) {
+        if (Update.end(true)) {
+            AK_LOG("[OTA] Raw Web OTA Success: %u bytes\n", (unsigned)raw.totalSize);
+        } else {
+            AK_LOG("[OTA] Raw Web OTA end failed (err=%u)\n", (unsigned)Update.getError());
+            Update.printError(Serial);
+        }
+        if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            g_app.ota_in_progress = false;
+            xSemaphoreGive(g_app.mutex);
+        }
+    } else if (raw.status == RAW_ABORTED) {
+        Update.abort();
+        AK_LOG("[OTA] Raw Web OTA aborted\n");
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
             g_app.ota_in_progress = false;
             xSemaphoreGive(g_app.mutex);
@@ -1028,16 +1263,20 @@ static void handle_artwork_image() {
 }
 
 void web_portal_start(void) {
+    const char *hdrs[] = {"X-Firmware-MD5"};
+    s_server.collectHeaders(hdrs, 1);
     s_server.on("/", HTTP_GET, handle_root);
     s_server.on("/api/status", HTTP_GET, handle_status);
+    s_server.on("/api/logs", HTTP_GET, handle_logs);
     s_server.on("/api/artwork.jpg", HTTP_GET, handle_artwork_image);
     s_server.on("/api/screenshot.bmp", HTTP_GET, handle_screenshot_bmp);
     s_server.on("/api/control", HTTP_POST, handle_control);
     s_server.on("/api/presets", HTTP_POST, handle_presets);
     s_server.on("/api/wifi", HTTP_POST, handle_wifi);
     s_server.on("/api/ota", HTTP_POST, handle_ota_done, handle_ota_upload);
+    s_server.on("/api/ota_raw", HTTP_POST, handle_ota_done, handle_ota_raw);
     s_server.begin();
-    Serial.println("[WEB] Web Preset, AirPlay & OTA Manager listening on port 80");
+    AK_LOG("[WEB] Web Preset, AirPlay & OTA Manager listening on port 80\n");
 }
 
 void web_portal_poll(void) {

@@ -11,6 +11,7 @@
 #include <lvgl.h>
 
 #include "app_state.h"
+#include "log_ring.h"
 #include "bsp/lcd_bsp.h"
 #include "bsp/cst816.h"
 #include "bsp/lcd_bl_pwm_bsp.h"
@@ -153,8 +154,8 @@ void app_mark_ap2_speaker_paired(const char *ip) {
     }
 }
 
-static void app_state_flush_prefs(void) {
-    if (s_save_playback_dirty && (uint32_t)(millis() - s_save_playback_dirty_ms) >= 500) {
+static void app_state_flush_prefs(bool force = false) {
+    if (s_save_playback_dirty && (force || (uint32_t)(millis() - s_save_playback_dirty_ms) >= 1500U)) {
         int cur_p = 0, vol = 18, km = 0, wc_p = 0;
         bool playing = true, also_dac = true, wc_act = false, sonos_native = true;
         AirPlaySpeaker cur_sp = {};
@@ -201,14 +202,38 @@ static void app_state_flush_prefs(void) {
     }
 
     if (s_save_presets_dirty) {
-        s_save_presets_dirty = false;
-        s_prefs.begin("airplayknob", false);
+        int p_cnt = 0;
+        StationPreset *p_buf = NULL;
+        bool copied = false;
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            s_prefs.putInt("preset_cnt", g_app.preset_count);
-            s_prefs.putBytes("presets", g_app.presets, sizeof(StationPreset) * g_app.preset_count);
+            p_cnt = g_app.preset_count;
+            if (p_cnt < 0) p_cnt = 0;
+            if (p_cnt > MAX_PRESETS) p_cnt = MAX_PRESETS;
+            size_t bytes = (size_t)p_cnt * sizeof(StationPreset);
+            if (bytes > 0) {
+                p_buf = (StationPreset *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!p_buf) p_buf = (StationPreset *)malloc(bytes);
+                if (p_buf) {
+                    memcpy(p_buf, g_app.presets, bytes);
+                    copied = true;
+                }
+            } else {
+                copied = true;
+            }
+            if (copied) {
+                s_save_presets_dirty = false;
+            }
             xSemaphoreGive(g_app.mutex);
         }
-        s_prefs.end();
+        if (copied) {
+            s_prefs.begin("airplayknob", false);
+            s_prefs.putInt("preset_cnt", p_cnt);
+            if (p_buf && p_cnt > 0) {
+                s_prefs.putBytes("presets", p_buf, sizeof(StationPreset) * (size_t)p_cnt);
+            }
+            s_prefs.end();
+        }
+        if (p_buf) free(p_buf);
     }
 
     if (s_save_wifi_dirty) {
@@ -269,6 +294,10 @@ static void app_state_flush_prefs(void) {
     }
 }
 
+void app_state_flush_prefs_now(void) {
+    app_state_flush_prefs(true);
+}
+
 void app_report_wifi_stream_stall(void) {
     if (WiFi.status() != WL_CONNECTED) return;
     const uint8_t *bp = WiFi.BSSID();
@@ -283,7 +312,7 @@ void app_report_wifi_stream_stall(void) {
         uint32_t oldest_age = 0;
         for (int i = 0; i < 8; i++) {
             if (s_bssid_penalties[i].strikes > 0 &&
-                (now_ms - s_bssid_penalties[i].last_stall_ms) >= 1800000U) {
+                (now_ms - s_bssid_penalties[i].last_stall_ms) >= 300000U) {
                 s_bssid_penalties[i].strikes = 0;
             }
             if (s_bssid_penalties[i].strikes > 0 &&
@@ -315,8 +344,8 @@ void app_report_wifi_stream_stall(void) {
         s_wifi_bssid_failover_requested = true;
         xSemaphoreGive(g_app.mutex);
     }
-    Serial.printf("[WIFI] Stream stall strike %u recorded on BSSID=%02X:%02X:%02X:%02X:%02X:%02X\n",
-                  (unsigned)new_strikes, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
+    AK_LOG("[WIFI] Stream stall strike %u recorded on BSSID=%02X:%02X:%02X:%02X:%02X:%02X\n",
+           (unsigned)new_strikes, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
 }
 
 void app_mark_wifi_stream_healthy(void) {
@@ -349,9 +378,66 @@ void app_mark_wifi_stream_healthy(void) {
         xSemaphoreGive(g_app.mutex);
     }
     if (updated_pref) {
-        Serial.printf("[WIFI] Marked BSSID=%02X:%02X:%02X:%02X:%02X:%02X verified-healthy for '%s'\n",
-                      cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], ssid_log);
+        AK_LOG("[WIFI] Marked BSSID=%02X:%02X:%02X:%02X:%02X:%02X verified-healthy for '%s'\n",
+               cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], ssid_log);
     }
+}
+
+static int8_t s_wifi_tx_power_qdbm = 80;
+
+void app_set_wifi_tx_power_qdbm(int8_t qdbm) {
+    if (qdbm < 8) qdbm = 8;
+    if (qdbm > 84) qdbm = 84;
+    s_wifi_tx_power_qdbm = qdbm;
+    esp_err_t e = esp_wifi_set_max_tx_power(s_wifi_tx_power_qdbm);
+    AK_LOG("[WIFI] Set max TX power=%d (%.2f dBm) err=%d\n",
+           (int)s_wifi_tx_power_qdbm, (float)s_wifi_tx_power_qdbm * 0.25f, (int)e);
+}
+
+int8_t app_get_wifi_tx_power_qdbm(void) {
+    return s_wifi_tx_power_qdbm;
+}
+
+bool app_pin_wifi_bssid(const char *bssid_str, int channel) {
+    uint8_t target_bssid[6] = {0};
+    int32_t target_ch = channel;
+    if (bssid_str && bssid_str[0] != '\0') {
+        unsigned int b[6] = {0};
+        if (sscanf(bssid_str, "%x:%x:%x:%x:%x:%x",
+                   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+            return false;
+        }
+        for (int i = 0; i < 6; i++) {
+            target_bssid[i] = (uint8_t)b[i];
+        }
+    } else {
+        const uint8_t *bp = WiFi.BSSID();
+        if (!bp) return false;
+        memcpy(target_bssid, bp, 6);
+        if (target_ch <= 0) {
+            target_ch = (int32_t)WiFi.channel();
+        }
+    }
+
+    char cur_ssid[36] = {0}, cur_pass[64] = {0};
+    if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        strncpy(cur_ssid, g_app.wifi_ssid, sizeof(cur_ssid) - 1);
+        strncpy(cur_pass, g_app.wifi_pass, sizeof(cur_pass) - 1);
+        xSemaphoreGive(g_app.mutex);
+    }
+    if (cur_ssid[0] == '\0') return false;
+
+    AK_LOG("[WIFI] Pinning/reassociating '%s' to BSSID=%02X:%02X:%02X:%02X:%02X:%02X ch=%ld\n",
+           cur_ssid, target_bssid[0], target_bssid[1], target_bssid[2],
+           target_bssid[3], target_bssid[4], target_bssid[5], (long)target_ch);
+    WiFi.disconnect(false);
+    vTaskDelay(pdMS_TO_TICKS(60));
+    if (target_ch > 0) {
+        WiFi.begin(cur_ssid, cur_pass, target_ch, target_bssid, true);
+    } else {
+        WiFi.begin(cur_ssid, cur_pass, 0, target_bssid, true);
+    }
+    return true;
 }
 
 void app_select_preset(int index, bool auto_play) {
@@ -474,6 +560,7 @@ void app_notify_pin_toast(const char *title, const char *msg, uint32_t color) {
 static bool speaker_should_use_ap2(const char *am, const char *et) {
     return (et && (strchr(et, '4') != NULL || strchr(et, '5') != NULL)) ||
            (am && (strcasestr(am, "AudioAccessory") != NULL ||
+                   strcasestr(am, "HomeAccessory") != NULL ||
                    strcasestr(am, "AppleTV") != NULL ||
                    strcasestr(am, "HomePod") != NULL ||
                    strcasestr(am, "Mac") != NULL ||
@@ -841,8 +928,6 @@ static void upsert_discovered_speaker(AirPlaySpeaker *found, int *count_inout,
     if (has_sf_flags) {
         if ((sf_flags & 0x08U) != 0) {
             req_pin = true;
-        } else if ((sf_flags & 0x200U) != 0 && !app_is_ap2_speaker_paired(ip_str)) {
-            req_pin = true;
         }
     }
 
@@ -1110,7 +1195,7 @@ static void discover_airplay_speakers(bool manual_scan) {
     for (size_t p = 0; p < sizeof(passes) / sizeof(passes[0]); p++) {
         mdns_result_t *res = NULL;
         if (mdns_query_generic(NULL, passes[p].service, "_tcp", MDNS_TYPE_PTR,
-                               passes[p].tx_type, passes[p].timeout_ms, 64, &res) == ESP_OK && res != NULL) {
+                               passes[p].tx_type, passes[p].timeout_ms, 36, &res) == ESP_OK && res != NULL) {
             collect_mdns_results(res, passes[p].is_raop, my_ip, scratch, &count, &pending_count, now_ms);
             mdns_query_results_free(res);
         }
@@ -1334,7 +1419,7 @@ static void discover_airplay_speakers(bool manual_scan) {
         g_app.speaker_scanning = false;
         xSemaphoreGive(g_app.mutex);
     }
-    Serial.printf("[MDNS] Speaker discovery complete: %d AirPlay speakers (+ Local 3.5mm Jack)\n", count > 0 ? count - 1 : 0);
+    AK_LOG("[MDNS] Speaker discovery complete: %d AirPlay speakers (+ Local 3.5mm Jack)\n", count > 0 ? count - 1 : 0);
     if (need_save_resolved_spk) {
         app_state_save_playback();
     }
@@ -1421,8 +1506,8 @@ static void update_wifi_negotiated_link_info(void) {
 static bool connect_best_wifi_ap(const char *ssid, const char *pass,
                                  const uint8_t *avoid_bssid = NULL, bool require_alternate = false) {
     if (!ssid || ssid[0] == '\0') return false;
-    Serial.printf("[WIFI] Scanning for best BSSID on SSID '%s'%s...\n",
-                  ssid, require_alternate ? " (failover scan)" : "");
+    AK_LOG("[WIFI] Scanning for best BSSID on SSID '%s'%s...\n",
+           ssid, require_alternate ? " (failover scan)" : "");
 
     WifiBssidPenalty penalties[8] = {};
     uint8_t pref_bssid[6] = {0};
@@ -1441,6 +1526,19 @@ static bool connect_best_wifi_ap(const char *ssid, const char *pass,
     // Full all-channel scan (250ms/ch) so we see all candidate APs and avoid overlapping non-standard channels (like Ch 2 / Ch 10)
     int n = WiFi.scanNetworks(false, false, false, 250);
     uint32_t now_ms = millis();
+    int32_t cur_rssi = require_alternate ? WiFi.RSSI() : 0;
+    int32_t cur_ch = require_alternate ? WiFi.channel() : 0;
+    uint8_t cur_strikes = 0;
+    if (require_alternate && avoid_bssid) {
+        for (int p = 0; p < 8; p++) {
+            if (penalties[p].strikes > 0 &&
+                (now_ms - penalties[p].last_stall_ms) < 300000U &&
+                memcmp(penalties[p].bssid, avoid_bssid, 6) == 0) {
+                cur_strikes = penalties[p].strikes;
+                break;
+            }
+        }
+    }
     int best_idx = -1;
     int best_score = -1000;
     for (int i = 0; i < n; i++) {
@@ -1452,46 +1550,66 @@ static bool connect_best_wifi_ap(const char *ssid, const char *pass,
         }
         int32_t rssi_i = WiFi.RSSI(i);
         int32_t ch_i = WiFi.channel(i);
-        int score = (int)rssi_i;
-        // Prefer standard non-overlapping 2.4 GHz channels (1, 6, 11) where CSMA/CA works cleanly without ACI
-        if (ch_i == 1 || ch_i == 6 || ch_i == 11) {
-            score += 15;
-        } else {
-            score -= 15; // Penalize non-standard channels (e.g., Ch 2, Ch 10) that suffer severe ACI
-        }
-        // Penalize APs suffering from 2.4 GHz Adjacent Channel Interference (1 <= |ch_i - ch_j| <= 4)
+
+        // Deduplicate virtual BSSIDs on the same AP radio (BSSID[0..4] + channel) when counting ACI neighbors
+        struct AciNeighbor {
+            uint8_t prefix[5];
+            int32_t ch;
+        };
+        AciNeighbor aci_seen[24] = {};
+        int unique_aci = 0;
         for (int j = 0; j < n; j++) {
             if (i == j) continue;
             int32_t ch_j = WiFi.channel(j);
             int32_t rssi_j = WiFi.RSSI(j);
             int diff = abs((int)ch_i - (int)ch_j);
             if (diff >= 1 && diff <= 4 && rssi_j >= -80) {
-                score -= 2;
+                const uint8_t *jb = WiFi.BSSID(j);
+                bool seen = false;
+                if (jb) {
+                    for (int k = 0; k < unique_aci; k++) {
+                        if (aci_seen[k].ch == ch_j && memcmp(aci_seen[k].prefix, jb, 5) == 0) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                }
+                if (!seen) {
+                    if (unique_aci < 24 && jb) {
+                        memcpy(aci_seen[unique_aci].prefix, jb, 5);
+                        aci_seen[unique_aci].ch = ch_j;
+                    }
+                    unique_aci++;
+                }
             }
         }
+
         int pen = 0;
         for (int p = 0; p < 8; p++) {
             if (penalties[p].strikes > 0 &&
-                (now_ms - penalties[p].last_stall_ms) < 1800000U &&
+                (now_ms - penalties[p].last_stall_ms) < 300000U &&
                 memcmp(penalties[p].bssid, cand_bssid, 6) == 0) {
-                pen = (int)penalties[p].strikes * 28;
+                pen = (int)penalties[p].strikes * 18;
                 break;
             }
         }
-        if (avoid_bssid && memcmp(cand_bssid, avoid_bssid, 6) == 0 && pen < 28) {
-            pen = 28;
+        if (avoid_bssid && memcmp(cand_bssid, avoid_bssid, 6) == 0 && pen < 18) {
+            pen = 18;
         }
-        score -= pen;
 
-        bool is_pref = has_pref && (pen == 0) && (rssi_i >= -76) &&
+        bool is_pref = has_pref &&
                        (strcasecmp(pref_ssid, ssid) == 0) &&
                        (memcmp(pref_bssid, cand_bssid, 6) == 0);
-        if (is_pref) {
-            score += 14;
-        }
+        int score = score_wifi_ap_candidate((int)rssi_i, (int)ch_i, pen, is_pref, unique_aci);
 
-        Serial.printf("[WIFI]   Candidate AP [%d]: BSSID=%s Ch=%ld RSSI=%ld dBm Pen=%d Pref=%d Score=%d\n",
-                      i, WiFi.BSSIDstr(i).c_str(), (long)ch_i, (long)rssi_i, pen, (int)is_pref, score);
+        AK_LOG("[WIFI]   Candidate AP [%d]: BSSID=%s Ch=%ld RSSI=%ld dBm Pen=%d ACI=%d Pref=%d Score=%d\n",
+               i, WiFi.BSSIDstr(i).c_str(), (long)ch_i, (long)rssi_i, pen, unique_aci, (int)is_pref, score);
+        if (require_alternate &&
+            !wifi_failover_candidate_allowed((int)rssi_i, (int)ch_i, (int)cur_rssi, (int)cur_ch, cur_strikes)) {
+            AK_LOG("[WIFI]   Skipping weak/same-ch failover candidate %s (Ch %ld %ld dBm vs cur Ch %ld %ld dBm)\n",
+                   WiFi.BSSIDstr(i).c_str(), (long)ch_i, (long)rssi_i, (long)cur_ch, (long)cur_rssi);
+            continue;
+        }
         if (rssi_i >= -78 && score > best_score) {
             best_score = score;
             best_idx = i;
@@ -1499,22 +1617,22 @@ static bool connect_best_wifi_ap(const char *ssid, const char *pass,
     }
     if (require_alternate && best_idx < 0) {
         WiFi.scanDelete();
-        Serial.printf("[WIFI] No alternate BSSID >= -78 dBm found for '%s'; keeping existing link.\n", ssid);
+        AK_LOG("[WIFI] No alternate BSSID >= -78 dBm found for '%s'; keeping existing link.\n", ssid);
         return false;
     }
     if (best_idx >= 0) {
         uint8_t target_bssid[6];
         memcpy(target_bssid, WiFi.BSSID(best_idx), 6);
         int32_t target_ch = WiFi.channel(best_idx);
-        Serial.printf("[WIFI] Connecting to '%s' locked to BSSID=%s (Ch %ld, Score %d)\n",
-                      ssid, WiFi.BSSIDstr(best_idx).c_str(), (long)target_ch, best_score);
+        AK_LOG("[WIFI] Connecting to '%s' locked to BSSID=%s (Ch %ld, Score %d)\n",
+               ssid, WiFi.BSSIDstr(best_idx).c_str(), (long)target_ch, best_score);
         WiFi.scanDelete();
         WiFi.disconnect(false);
         vTaskDelay(pdMS_TO_TICKS(50));
         WiFi.begin(ssid, pass, target_ch, target_bssid, true);
     } else {
         WiFi.scanDelete();
-        Serial.printf("[WIFI] Connecting to SSID: %s (auto BSSID)\n", ssid);
+        AK_LOG("[WIFI] Connecting to SSID: %s (auto BSSID)\n", ssid);
         WiFi.disconnect(false);
         vTaskDelay(pdMS_TO_TICKS(50));
         WiFi.begin(ssid, pass);
@@ -1584,7 +1702,7 @@ static void network_manager_task(void *arg) {
     if (ssid[0] != '\0') {
         connect_best_wifi_ap(ssid, pass);
     } else {
-        Serial.println("[WIFI] No saved Wi-Fi SSID. Swipe Down on touchscreen -> Wi-Fi Scan to connect.");
+        AK_LOG("[WIFI] No saved Wi-Fi SSID. Swipe Down on touchscreen -> Wi-Fi Scan to connect.\n");
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
             strncpy(g_app.status_text, "Swipe Down -> Wi-Fi Scan", sizeof(g_app.status_text) - 1);
             xSemaphoreGive(g_app.mutex);
@@ -1595,6 +1713,9 @@ static void network_manager_task(void *arg) {
     uint32_t last_mdns_scan_ms = 0;
     uint32_t last_link_info_ms = 0;
     bool post_connect_followup_done = false;
+    bool had_initial_connect = false;
+    bool skip_next_reconn_count = false;
+    bool outage_rescan_done = false;
 
     for (;;) {
         wl_status_t st = WiFi.status();
@@ -1617,6 +1738,12 @@ static void network_manager_task(void *arg) {
                     snprintf(g_app.wifi_ip, sizeof(g_app.wifi_ip), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
                     g_app.wifi_connected_since_ms = millis();
                     just_connected = true;
+                    if (had_initial_connect && !skip_next_reconn_count) {
+                        g_app.wifi_reconnect_count++;
+                    }
+                    had_initial_connect = true;
+                    skip_next_reconn_count = false;
+                    outage_rescan_done = false;
                 }
             } else {
                 g_app.wifi_connected_since_ms = 0;
@@ -1694,7 +1821,7 @@ static void network_manager_task(void *arg) {
             }
             if (just_connected) {
                 esp_wifi_set_ps(WIFI_PS_NONE);
-                esp_wifi_set_max_tx_power(72); // 18.0 dBm balances strong ACK SNR with clean EVM inside aluminum bezel
+                esp_wifi_set_max_tx_power(s_wifi_tx_power_qdbm); // Balance strong ACK SNR with clean EVM inside aluminum bezel
                 if (fb_idx == 0) {
                     s_save_wifi_dirty = true;
                 }
@@ -1704,14 +1831,14 @@ static void network_manager_task(void *arg) {
                     last_mdns_scan_ms = 0;
                     post_connect_followup_done = false;
                 }
-                Serial.printf("[WIFI] Link up: %s (%d Mbps, %s, Ch %u, BSSID %s, RSSI %ld dBm, IP %s)\n",
-                              ssid, g_app.wifi_speed_mbps, g_app.wifi_phy_mode,
-                              g_app.wifi_channel, g_app.wifi_bssid, (long)g_app.wifi_rssi, g_app.wifi_ip);
+                AK_LOG("[WIFI] Link up: %s (%d Mbps, %s, Ch %u, BSSID %s, RSSI %ld dBm, IP %s)\n",
+                       ssid, g_app.wifi_speed_mbps, g_app.wifi_phy_mode,
+                       g_app.wifi_channel, g_app.wifi_bssid, (long)g_app.wifi_rssi, g_app.wifi_ip);
             }
         }
 
         if (do_wifi_scan) {
-            Serial.println("[WIFI] Starting Wi-Fi network scan...");
+            AK_LOG("[WIFI] Starting Wi-Fi network scan...\n");
             if (!connected) {
                 // Stop active STA connection attempt & auto-reconnect first so esp_wifi_scan_start()
                 // does not immediately return ESP_ERR_WIFI_STATE (WIFI_SCAN_FAILED = -2)
@@ -1723,14 +1850,14 @@ static void network_manager_task(void *arg) {
             WiFi.scanDelete();
             int n = WiFi.scanNetworks(false, false);
             if (n < 0) {
-                Serial.printf("[WIFI] Scan attempt 1 returned %d; resetting STA state and retrying...\n", n);
+                AK_LOG("[WIFI] Scan attempt 1 returned %d; resetting STA state and retrying...\n", n);
                 WiFi.setAutoReconnect(false);
                 WiFi.disconnect(false);
                 esp_wifi_disconnect();
                 vTaskDelay(pdMS_TO_TICKS(250));
                 n = WiFi.scanNetworks(false, false);
             }
-            Serial.printf("[WIFI] Scan completed: %d APs found\n", n);
+            AK_LOG("[WIFI] Scan completed: %d APs found\n", n);
             if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 int cnt = 0;
                 for (int i = 0; i < n && cnt < MAX_WIFI_SCAN; i++) {
@@ -1771,21 +1898,45 @@ static void network_manager_task(void *arg) {
 
         uint32_t wait_elapsed = millis() - last_wifi_attempt_ms;
         if (do_bssid_failover && !do_reconnect && connected && ssid[0] != '\0' &&
-            (s_last_bssid_failover_ms == 0 || (uint32_t)(millis() - s_last_bssid_failover_ms) >= 25000U)) {
+            (s_last_bssid_failover_ms == 0 || (uint32_t)(millis() - s_last_bssid_failover_ms) >= 60000U)) {
             uint8_t cur_bssid[6] = {0};
             const uint8_t *bp = WiFi.BSSID();
             if (bp) memcpy(cur_bssid, bp, 6);
             s_last_bssid_failover_ms = millis();
             if (connect_best_wifi_ap(ssid, pass, bp ? cur_bssid : NULL, true)) {
+                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    g_app.wifi_bssid_failover_count++;
+                    xSemaphoreGive(g_app.mutex);
+                }
+                skip_next_reconn_count = true;
                 last_wifi_attempt_ms = millis();
                 connected = false;
             }
         }
         if (do_reconnect) {
-            Serial.printf("[WIFI] Reconnecting to %s...\n", ssid);
+            AK_LOG("[WIFI] Reconnecting to %s...\n", ssid);
+            if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                g_app.wifi_reconnect_count++;
+                xSemaphoreGive(g_app.mutex);
+            }
+            skip_next_reconn_count = true;
+            outage_rescan_done = false;
             WiFi.setAutoReconnect(true);
             WiFi.disconnect(false);
             vTaskDelay(pdMS_TO_TICKS(150));
+            connect_best_wifi_ap(ssid, pass);
+            last_wifi_attempt_ms = millis();
+        } else if (!connected && !do_wifi_scan && !g_app.wifi_scanning && !modal_open && ssid[0] != '\0' &&
+                   !outage_rescan_done && wait_elapsed >= 6000 && !(st == WL_NO_SSID_AVAIL && wait_elapsed >= 8000)) {
+            outage_rescan_done = true;
+            AK_LOG("[WIFI] Disconnected >6s (status=%d); re-scanning APs for '%s'...\n", (int)st, ssid);
+            if (had_initial_connect && xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                g_app.wifi_reconnect_count++;
+                xSemaphoreGive(g_app.mutex);
+            }
+            skip_next_reconn_count = true;
+            WiFi.disconnect(false);
+            vTaskDelay(pdMS_TO_TICKS(100));
             connect_best_wifi_ap(ssid, pass);
             last_wifi_attempt_ms = millis();
         } else if (!connected && !do_wifi_scan && !g_app.wifi_scanning && !modal_open && ssid[0] != '\0' &&
@@ -1800,7 +1951,13 @@ static void network_manager_task(void *arg) {
                     xSemaphoreGive(g_app.mutex);
                 }
             }
-            Serial.printf("[WIFI] Trying Wi-Fi SSID '%s' (prev status=%d)...\n", ssid, (int)st);
+            AK_LOG("[WIFI] Trying Wi-Fi SSID '%s' (prev status=%d)...\n", ssid, (int)st);
+            if (had_initial_connect && xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                g_app.wifi_reconnect_count++;
+                xSemaphoreGive(g_app.mutex);
+            }
+            skip_next_reconn_count = true;
+            outage_rescan_done = false;
             WiFi.disconnect(false);
             vTaskDelay(pdMS_TO_TICKS(100));
             connect_best_wifi_ap(ssid, pass);
@@ -1817,8 +1974,9 @@ static void network_manager_task(void *arg) {
             }
             ArduinoOTA.setHostname("airplayknob");
             ArduinoOTA.setMdnsEnabled(false); // Prevent ArduinoOTA from re-initializing ESP-IDF mdns
+            ArduinoOTA.setTimeout(10000); // Tolerate Wi-Fi/flash-erase hiccups (10s x 4 vs default 1s x 4)
             ArduinoOTA.onStart([]() {
-                Serial.println("[OTA] ArduinoOTA Start");
+                AK_LOG("[OTA] ArduinoOTA Start\n");
                 if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                     g_app.ota_in_progress = true;
                     g_app.ota_progress_pct = 0;
@@ -1833,10 +1991,10 @@ static void network_manager_task(void *arg) {
                 }
             });
             ArduinoOTA.onEnd([]() {
-                Serial.println("\n[OTA] ArduinoOTA Complete");
+                AK_LOG("[OTA] ArduinoOTA Complete\n");
             });
             ArduinoOTA.onError([](ota_error_t error) {
-                Serial.printf("[OTA] Error[%u]\n", error);
+                AK_LOG("[OTA] Error[%u]\n", error);
                 if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                     g_app.ota_in_progress = false;
                     xSemaphoreGive(g_app.mutex);
@@ -1844,7 +2002,7 @@ static void network_manager_task(void *arg) {
             });
             ArduinoOTA.begin();
             mdns_started = true;
-            Serial.printf("[WIFI] Connected! IP=%s (http://airplayknob.local/ | OTA port 3232)\n", WiFi.localIP().toString().c_str());
+            AK_LOG("[WIFI] Connected! IP=%s (http://airplayknob.local/ | OTA port 3232)\n", WiFi.localIP().toString().c_str());
         }
 
         if (connected && mdns_started) {
@@ -1854,11 +2012,11 @@ static void network_manager_task(void *arg) {
         // Run initial mDNS speaker scan immediately upon Wi-Fi connect (before HTTP stream starts),
         // one quiet follow-up scan ~12s later (when safe / non-AirPlay) to catch sleepy battery speakers,
         // and thereafter ONLY scan when safe, paused, or if the selected speaker still needs its IP resolved.
-        uint32_t scan_interval_ms = 30000;
         bool active_spk_needs_ip =
             (g_app.current_speaker >= 0 && g_app.current_speaker < g_app.speaker_count &&
              !g_app.speakers[g_app.current_speaker].is_local_dac &&
              g_app.speakers[g_app.current_speaker].ip[0] == '\0');
+        uint32_t scan_interval_ms = (active_spk_needs_ip || g_app.speaker_count <= 1) ? 30000U : 600000U;
         bool discovery_needed = active_spk_needs_ip || !g_app.playing;
         bool initial_scan_due = (last_mdns_scan_ms == 0);
         bool followup_window_reached = !post_connect_followup_done && (last_mdns_scan_ms > 0) &&
@@ -1897,8 +2055,8 @@ extern "C" esp_err_t __wrap_esp_wifi_init(const wifi_init_config_t *config) {
     cfg.rx_ba_win = 12;           // < static_rx_buf_num; 12-slot 802.11n AMPDU reorder window prevents BA drops
     cfg.tx_buf_type = 1;          // DYNAMIC_TX_BUFFER (required when CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=1)
     cfg.static_tx_buf_num = 0;
-    cfg.dynamic_tx_buf_num = 48;  // On-demand Internal DMA SRAM TX buffers (~90KB free Internal SRAM headroom)
-    cfg.cache_tx_buf_num = 64;    // 64 PSRAM->MAC staging slots (~500ms cushion for PSRAM lwIP pbufs, 0B Internal SRAM)
+    cfg.dynamic_tx_buf_num = 28;  // Balanced Internal DMA SRAM TX buffers while keeping >33 KB free SRAM
+    cfg.cache_tx_buf_num = 64;    // 64 PSRAM->MAC staging slots (~500ms cushion for PSRAM lwIP pbufs)
     cfg.feature_caps |= CONFIG_FEATURE_CACHE_TX_BUF_BIT;
     cfg.csi_enable = 0;
     esp_err_t err = __real_esp_wifi_init(&cfg);
@@ -1916,24 +2074,25 @@ void setup() {
 
     Serial.begin(115200);
     delay(200);
+    log_ring_init();
     Serial.println("\n==========================================");
     Serial.println("  AirPlayKnob - SomaFM to AirPlay Streamer");
     Serial.println("==========================================");
-    Serial.printf("[BOOT] Build=%s reset_reason=%d\n", AIRPLAYKNOB_BUILD_ID, (int)esp_reset_reason());
+    AK_LOG("[BOOT] Build=%s reset_reason=%d\n", AIRPLAYKNOB_BUILD_ID, (int)esp_reset_reason());
 
     app_state_init();
     battery_monitor_init();
 
-    Serial.printf("[BOOT] Free Internal Heap: %u bytes, Free PSRAM: %u bytes\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    AK_LOG("[BOOT] Free Internal Heap: %u bytes, Free PSRAM: %u bytes\n",
+           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
     // Initialize Wi-Fi STA early so Wi-Fi MAC DMA buffers get contiguous internal SRAM
     WiFi.useStaticBuffers(false);
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
     WiFi.mode(WIFI_STA);
-    Serial.printf("[WIFI-INIT] custom_cfg_err=%d free_heap=%u free_psram=%u\n",
-                  s_wifi_custom_init_err, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    AK_LOG("[WIFI-INIT] custom_cfg_err=%d free_heap=%u free_psram=%u\n",
+           s_wifi_custom_init_err, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
     // Enable 802.11b/g/n (HT20 A-MPDU TX aggregation) so 125.3 pkt/s AirPlay 2 RTP streams
     // aggregate cleanly across Knob -> AP -> HomePod without CSMA/CA TX queue starvation.
     esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
@@ -1941,7 +2100,7 @@ void setup() {
     WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
-    esp_wifi_set_max_tx_power(72); // 18.0 dBm ceiling balances strong ACK SNR with clean EVM inside CNC aluminum ring
+    esp_wifi_set_max_tx_power(s_wifi_tx_power_qdbm); // Balance strong ACK SNR with clean EVM inside CNC aluminum ring
 
     // Initialize Touch + DRV2605 Haptics + 360x360 QSPI Display (with backlight still OFF)
     Touch_Init();
@@ -2076,13 +2235,11 @@ static void poll_serial_debug(void) {
                                   (int)bt.charging, (int)bt.charged, (int)bt.low_battery, (int)bt.critical_battery);
                 } else if (strncasecmp(s_cmd, "TXPWR ", 6) == 0) {
                     int pwr = atoi(s_cmd + 6);
-                    if (pwr < 8) pwr = 8;
-                    if (pwr > 84) pwr = 84;
-                    esp_err_t e = esp_wifi_set_max_tx_power((int8_t)pwr);
+                    app_set_wifi_tx_power_qdbm((int8_t)pwr);
                     int8_t actual = 0;
-                    esp_wifi_get_max_tx_power(&actual);
+                    esp_err_t e = esp_wifi_get_max_tx_power(&actual);
                     Serial.printf("[DBG] Set TX power=%d -> actual=%d (%.2f dBm) err=%d\n",
-                                  pwr, (int)actual, (float)actual * 0.25f, (int)e);
+                                  (int)app_get_wifi_tx_power_qdbm(), (int)actual, (float)actual * 0.25f, (int)e);
                 } else if (strncasecmp(s_cmd, "PROTO ", 6) == 0) {
                     const char *arg = s_cmd + 6;
                     uint8_t mask = (strcasecmp(arg, "bg") == 0)
@@ -2113,7 +2270,7 @@ static void poll_serial_debug(void) {
                         WiFi.begin(cur_ssid, cur_pass, ch, target_bssid, true);
                     }
                 } else if (strcasecmp(s_cmd, "REBOOT") == 0) {
-                    app_state_flush_prefs();
+                    app_state_flush_prefs_now();
                     Serial.println("[DBG] Rebooting...");
                     delay(100);
                     ESP.restart();

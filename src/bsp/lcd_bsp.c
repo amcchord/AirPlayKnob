@@ -26,6 +26,7 @@ static volatile uint32_t s_last_fps = 60;
 static volatile uint32_t s_last_frame_us = 0;
 static int64_t s_flush_start_us = 0;
 static volatile bool s_capture_mirror = false;
+static volatile bool s_lcd_paused = false;
 
 static void example_increase_lvgl_tick(void *arg);
 static bool example_notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx);
@@ -316,9 +317,21 @@ void bsp_lvgl_unlock(void) {
     xSemaphoreGive(lvgl_mux);
 }
 
+void bsp_lcd_set_paused(bool paused) {
+    s_lcd_paused = paused;
+}
+
+bool bsp_lcd_is_paused(void) {
+    return s_lcd_paused;
+}
+
 static void example_lvgl_port_task(void *arg) {
     uint32_t task_delay_ms = EXAMPLE_LVGL_TASK_MAX_DELAY_MS;
     for (;;) {
+        if (s_lcd_paused) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
         if (bsp_lvgl_lock(-1)) {
             task_delay_ms = lv_timer_handler();
             bsp_lvgl_unlock();

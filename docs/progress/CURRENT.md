@@ -1,19 +1,18 @@
-# Current state — 2026-11-13 (`v1.1.0`)
+# Current state — 2026-11-21 (`v1.2.0`)
 
-**AirPlayKnob `v1.1.0` shipped and verified on hardware.** Both the original and
-newly attached battery-equipped Waveshare ESP32-S3-Knob-Touch-LCD-1.8 units are
-supported by unified `v1.1.0` firmware on `main`:
+**AirPlayKnob `v1.2.0` is verified on hardware (`app0`) and committed to `main`.** All core AirPlay 2 reliability, pairing, Core 1 responsiveness, and wireless diagnostic hardening changes are live and verified across **HomeView** (`HomeAccessory17,1`), **Workshop (HomePod)** (`AudioAccessory5,1`), and interactive multi-speaker/visualizer checks:
 
-- **Sustained HomePod AirPlay 2 & HTTP Streaming**:
-  - Raw lwIP `IcyRawTcp` HTTP client (`16 × MSS = 22,976 B` receive window, `TF_SACK` cleared, immediate ACK, DNS cache, and multi-AP BSSID stall failover with NVS `pref_bssid`) keeps the 256 KiB MP3 and 512 KiB PCM buffers full (`~2,955 ms` PCM / `~252 KB` MP3) across both local 3.5mm DAC and AirPlay playback.
-  - Reclaimed `~92 KB` free Internal DMA SRAM (`~81.9 KB` largest contiguous block) and configured ESP-IDF Wi-Fi (`__wrap_esp_wifi_init`, `custom_cfg_err=0`) with `64` PSRAM `cache_tx_buf` staging slots + `48` dynamic MAC TX buffers, `802.11b/g/n` HT20 A-MPDU aggregation, and `IP_TOS = 0xA0` (`DSCP CS5` / `AC_VI`).
-  - Fixed `RaopClient::sendSyncPacket()` (`PT=0xD4`) to derive `sync_rtp_ts` monotonically from wall-clock `sync_ntp` (`ntp_to_ts(sync_ntp, 44100)` with `m_latency_frames = 88,200` on AirPlay 2) instead of `m_head_ts`, paired with lossless `flushUnsentPacket()` (`750 ms` hold), `4.0 ms` NACK repair pacing, and `20 ms` lock-free `raop_tx` state caching.
-  - Verified on **Workshop (HomePod)** (`AudioAccessory5,1`): `27,605 / 27,605` RTP originals accepted (`0` local/driver rejects, `0` retries, `0` audio gap events `> 50 ms`, `16 ms` max gap, `0` underruns), followed by multi-hour uninterrupted listening confirmed by the user.
-- **Battery & Charge State Telemetry**:
-  - Calibrated `GPIO 1` (`ADC1_CHANNEL_0`) LiPo SoC + `USB_SERIAL_JTAG` SOF and voltage-step/slope charge estimator (`src/bsp/battery_monitor.cpp`).
-  - Home player screen (`Tab 0`) keeps the artwork clean by displaying the top-center battery indicator only when actively charging or below `20%` (and hiding once full), while Settings (`Tab 3`), Web Portal, `/api/status`, and `BATTERY` CLI expose continuous telemetry.
-- **Full-LAN Alphabetical AirPlay Speaker Discovery**:
-  - Two-pass PSRAM mDNS scan (`_airplay._tcp` + `_raop._tcp`, up to 48 speakers) sorted case-insensitively (`A -> Z`, `Local 3.5mm Jack` last).
-- **Release & CI**:
-  - All five host test suites (`test_alac_packets.py`, `test_rtsp_responses.py`, `test_network_policy.py`, `test_pcm_buffer.py`, `test_battery_monitor.py`) and clean credential-free PlatformIO builds run in GitHub Actions.
-  - Clean credential-free `AirPlayKnob-v1.1.0-factory.bin` and `AirPlayKnob-v1.1.0-ota.bin` assets published on GitHub Releases (`v1.1.0`).
+- **AirPlay 2 Pairing, Control-Loop & RTP Hardening**:
+  - Fixed a `uint64_t` unsigned underflow in `RaopClient::pollControlAndKeepalive()` when `drainRtspResponses()` advanced `m_last_rtsp_rx_us`, and raised the transient RTSP feedback watchdog from `12s` to `20s`.
+  - Added host-tested AP2 transient pairing failure classification (`ap2_after_hkp4_failure()` / `ap2_after_hkp3_failure()` in `include/network_diagnostics.h`) and unconditional `m4_status` reporting on M3->M4 failure in `doAp2PairTransient()`, eliminating false `HKP=3` -> 4-digit PIN lockouts (`pin_halted_ip`) on transient M3->M4 transport timeouts (`status=0`).
+  - Fixed `0x80 0xD6` repair headers to carry `slot.seq`, replaced linear `m_seq_num` ChaCha20 nonces with a 64-bit monotonic LE counter (`m_audio_nonce`, preventing nonce reuse after 65,536 packets), moved binary plist (`plist_bin.c`) and PIN pairing buffers onto PSRAM (`raop_alloc`), added `noteAudioPause()` + post-underrun buffering (`2,200 ms` PCM + `32 KB` MP3 / bounded fallback) + staged `flushUnsentPacket()` TX probe backoff (`4 -> 8 -> 12 ms`), and required two consecutive degraded 15s `[RAOP-HEALTH]` windows (30s) before reporting a Wi-Fi stall.
+- **Core 1 Responsiveness, Wi-Fi TX Power & BSSID Guardrails**:
+  - Tuned LVGL task scheduling (`EXAMPLE_LVGL_TASK_MAX_DELAY_MS=15`, `MIN_DELAY=2`, `PRIORITY=2`) so Core 1 `WebServer` / `ArduinoOTA` stay responsive during rendering, and added lock-free `radio_get_vu_snapshot()` + PSRAM chunked `/api/status`.
+  - Set default Wi-Fi max TX power to `20.00 dBm` (`80 qdBm`, verified `0%` 1400B ICMP loss vs `40–87%` below) with balanced `dynamic_tx_buf_num=28` / `cache_tx_buf_num=64` (`custom_cfg_err=0`) and host-tested same-channel weak-AP failover filtering (`wifi_failover_candidate_allowed()`).
+  - Added PSRAM 320-line circular logger (`include/log_ring.h`, `src/log_ring.cpp`) exposed via `GET /api/logs?since=<seq>`, raw HTTP firmware upload (`POST /api/ota_raw` with `X-Firmware-MD5`), and `ArduinoOTA.setTimeout(10000)`.
+- **Verified Live Hardware Results on Final `v1.2.0` (`app0`, volume `<= 10`, primary Ch 1 AP at `-64..-53 dBm`)**:
+  - **HomeView (`HomeAccessory17,1`)**: `5-min` final `v1.2.0` soak (`313.6s` wall / `311.7s` sample span, vol `8`) completed with **`0` disconnects, `0` BSSID failovers, `0` Wi-Fi reconnects, `0` socket rejects**, `tx_retries=479`, `driver_tx_rejected_delta=503`, `max_audio_gap_ms=211`, `feedback_ok=146 / err=0`, `ntp_replies=122`, `min_free_heap=34,640 B`; an earlier `10-min` `v1.2.0-rc1` soak (`619.1s`) also ran with `0` disconnects and `0` failovers. Because the test unit sits inside its CNC aluminum housing (`-64 dBm` at desk vs `-35 dBm` unshielded) amid 2.4 GHz desk congestion, HTTP stream reads still periodically paused (`10` underruns / `9` mirror stalls over 5 min).
+  - **Workshop HomePod (`AudioAccessory5,1`)**: `5-min` final `v1.2.0` soak (`305.8s`, vol `8`) stayed locked on the primary Ch 1 AP (`0` BSSID failovers, `0` Wi-Fi reconnects, `pin_halted_ip=""`), hit `127` driver rejects, and automatically recovered via `HKP=4` after one 20s RTSP feedback fade (`disconnect_count_delta=1`, post-recovery `tx_retries=0`, `max_audio_gap_ms=16`, `audio_gap_events=0`, `min_free_heap=34,640 B`).
+  - **Interactive Switching, Controls & WhiteCap**: Preset changes (`0->2->4->0`), low-volume steps (`6->10->8`), pause/resume (including live `HKP=4` transient timeout retries without PIN lockout and live same-channel weak-AP failover rejection), HomeView <-> Workshop switching (`10s` steady holds on each), and 30s WhiteCap visualizer toggling while streaming all passed with zero reboots and final idle state cleanly paused (`playing=false`, `free_heap=91,220 B`, `min_free_heap=34,640 B`).
+- **Build & Host Regression Suites**:
+  - Clean credential-free `/Users/austinmcchord/.pio-venv/bin/pio run` build (`1,834,039 B` image, `27.3%` RAM, `29.1%` Flash) and all five host regression suites (`test_alac_packets.py`, `test_battery_monitor.py`, `test_network_policy.py`, `test_pcm_buffer.py`, `test_rtsp_responses.py`) pass.

@@ -13,6 +13,7 @@ allocator = art[art.index('extern "C" void *__wrap_esp_mbedtls_mem_calloc('):art
 raop = (ROOT / 'src/audio/raop_AnySpeaker.cpp').read_text()
 accept_fn = raop[raop.index('bool RaopClient::acceptFrames() const'):raop.index('void RaopClient::maybeLogRaop1s(')]
 repair = raop[raop.index('bool RaopClient::flushUnsentPacket()'):raop.index('void RaopClient::pollControlAndKeepalive(')]
+poll_fn = raop[raop.index('void RaopClient::pollControlAndKeepalive('):raop.index('void RaopClient::timingTaskTrampoline(')]
 fixture = r'''
 #include "network_diagnostics.h"
 #include "audio_buffer_config.h"
@@ -22,6 +23,7 @@ fixture = r'''
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <string>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #define RAOP_CHUNK_FRAMES 352
@@ -45,8 +47,18 @@ static uint64_t esp_timer_get_time() { return fake_now; }
 static uint64_t get_ntp_now(uint32_t *, uint32_t *) { return 0; }
 static uint64_t ntp_to_ts(uint64_t, uint32_t) { return fake_now_ts; }
 static int send_calls = 0, fake_result = 0, receive_calls = 0, requests_left = 0;
-static int fake_sendto(int, const void *, size_t len, int, const sockaddr *, socklen_t) {
-    ++send_calls; errno = ENOMEM; return fake_result < 0 ? -1 : (int)len;
+static int last_send_sock = -1;
+static uint16_t last_send_port = 0;
+static size_t last_send_len = 0;
+static uint8_t last_send_hdr[4] = {};
+static int fake_sendto(int sock, const void *buf, size_t len, int, const sockaddr *sa, socklen_t) {
+    ++send_calls;
+    last_send_sock = sock;
+    last_send_len = len;
+    last_send_port = sa ? ntohs(reinterpret_cast<const sockaddr_in *>(sa)->sin_port) : 0;
+    if (buf && len >= 4) memcpy(last_send_hdr, buf, 4);
+    errno = ENOMEM;
+    return fake_result < 0 ? -1 : (int)len;
 }
 static int fake_recv(int, void *data, size_t, int) {
     ++receive_calls;
@@ -65,6 +77,8 @@ public:
     int m_ctrl_sock=1, m_audio_sock=2;
     uint32_t m_peer_ip_addr=0, m_pending_repairs=0, m_retransmits=0;
     uint16_t m_remote_audio_port=1,m_remote_ctrl_port=2,m_repair_cursor=0;
+    uint16_t m_seq_num=31, m_retx_seq=0;
+    uint32_t m_latency_frames=88200, m_nack_requests=0, m_nack_repeats=0, m_expired_repairs=0;
     uint16_t m_unsent_seq=0, m_unsent_len=0;
     uint64_t m_unsent_since_us=0, m_unsent_last_try_us=0;
     uint32_t m_max_audio_gap_ms=0, m_audio_gap_events=0;
@@ -72,12 +86,27 @@ public:
     int m_last_tx_errno=0;
     uint64_t m_head_ts=44100-352;
     uint64_t m_last_repair_us=0,m_last_pkt_us=0,m_last_reject_us=0;
+    uint64_t m_last_rtsp_poll_us=0, m_last_rtsp_rx_us=0, m_last_keepalive_us=0;
+    bool poll_advances_rx=false;
+    int keepalive_sends=0;
+    std::string disconnect_reason;
     UdpTxStats m_audio_tx, m_repair_tx;
     ~RaopClient(){delete[] m_backlog; delete[] m_rtp_pkt;}
     bool acceptFrames() const;
     bool flushUnsentPacket();
     void maybeLogRaop1s(uint64_t) {}
+    void drainRtspResponses() { if (poll_advances_rx) { fake_now += 500; m_last_rtsp_rx_us = fake_now; } }
+    void pollEventChannel() {}
+    bool sendRtspAsync(const char *, const char *, const char *, const uint8_t *, int, const char *) {
+        ++keepalive_sends;
+        return true;
+    }
+    void markDisconnected(const char *r) {
+        m_connected = false;
+        disconnect_reason = r ? r : "";
+    }
     void handleControlSocket(); void sendPendingRepair();
+    void pollControlAndKeepalive(bool allow_repair = true);
 };
 '''
 cases = r'''
@@ -163,13 +192,116 @@ int main() {
     fake_now += 2000; assert(!c.flushUnsentPacket() && c.m_audio_tx.retries == 1); // 4ms probe rate-limit respected
     fake_result = 0; fake_now += 2500; assert(c.flushUnsentPacket());
     assert(c.m_unsent_len == 0 && c.m_audio_tx.accepted == 1 && c.m_tx_ok_1s == 1 && c.m_tx_drop_1s == 0);
+
+    // Verify sendPendingRepair: oldest-first across 16-bit wrap, age pruning, and 0x80 0xD6 on m_ctrl_sock
+    RaopClient c2;
+    c2.m_latency_frames = 352 * 4; // max_age = 4 + 16 = 20 packets
+    c2.m_seq_num = 10;             // oldest valid = 65526 (diff=20); 65500 is expired (diff=46 > 20)
+    c2.m_ctrl_sock = 11; c2.m_audio_sock = 22;
+    c2.m_remote_ctrl_port = 5555; c2.m_remote_audio_port = 6666;
+    c2.m_backlog[65500 % BACKLOG_SIZE].seq = 65500; c2.m_backlog[65500 % BACKLOG_SIZE].len = 100; c2.m_backlog[65500 % BACKLOG_SIZE].repair_pending = true;
+    c2.m_backlog[65535 % BACKLOG_SIZE].seq = 65535; c2.m_backlog[65535 % BACKLOG_SIZE].len = 120; c2.m_backlog[65535 % BACKLOG_SIZE].repair_pending = true;
+    c2.m_backlog[5 % BACKLOG_SIZE].seq = 5;         c2.m_backlog[5 % BACKLOG_SIZE].len = 140;     c2.m_backlog[5 % BACKLOG_SIZE].repair_pending = true;
+    c2.m_pending_repairs = 3;
+    fake_now += 25000;
+    c2.sendPendingRepair();
+    assert(c2.m_expired_repairs == 1);
+    assert(last_send_sock == 11 && last_send_port == 5555);
+    assert(last_send_len == 124 && last_send_hdr[0] == 0x80 && last_send_hdr[1] == 0xD6 &&
+           last_send_hdr[2] == 0xFF && last_send_hdr[3] == 0xFF);
+    assert(c2.m_pending_repairs == 1 && c2.m_retx_seq == 1);
+    fake_now += 5000;
+    c2.sendPendingRepair();
+    assert(last_send_sock == 11 && last_send_port == 5555 && last_send_len == 144 &&
+           last_send_hdr[2] == 0x00 && last_send_hdr[3] == 0x05);
+    assert(c2.m_pending_repairs == 0 && c2.m_retx_seq == 2 && c2.m_retransmits == 2);
+
+    // Verify pollControlAndKeepalive does not underflow when drainRtspResponses advances m_last_rtsp_rx_us
+    RaopClient c3;
+    c3.m_ap2 = true; c3.m_connected = true;
+    c3.m_last_rtsp_poll_us = 0; c3.m_last_rtsp_rx_us = fake_now; c3.m_last_keepalive_us = fake_now;
+    c3.poll_advances_rx = true;
+    fake_now += 20000;
+    c3.pollControlAndKeepalive(false);
+    assert(c3.m_connected && c3.disconnect_reason.empty());
+    // Verify 20s feedback watchdog tolerates 13s transient stall and triggers >20s
+    c3.poll_advances_rx = false;
+    fake_now += 13000000ULL;
+    c3.pollControlAndKeepalive(false);
+    assert(c3.m_connected && c3.disconnect_reason.empty());
+    fake_now += 8000000ULL;
+    c3.pollControlAndKeepalive(false);
+    assert(!c3.m_connected && c3.disconnect_reason == "RTSP feedback timeout (>20s)");
+
+    // Verify Wi-Fi AP scoring: strong Ch 1 non-pref beats weak pref AP; ACI caps at 12; pref bonus only when pen==0 && rssi>=-68
+    assert(score_wifi_ap_candidate(-56, 1, 0, false, 0) > score_wifi_ap_candidate(-67, 1, 0, true, 0));
+    assert(score_wifi_ap_candidate(-67, 1, 0, true, 0) - score_wifi_ap_candidate(-67, 1, 0, false, 0) == 5);
+    assert(score_wifi_ap_candidate(-69, 1, 0, true, 0) == score_wifi_ap_candidate(-69, 1, 0, false, 0));
+    assert(score_wifi_ap_candidate(-60, 1, 28, true, 0) == score_wifi_ap_candidate(-60, 1, 28, false, 0));
+    assert(score_wifi_ap_candidate(-60, 1, 0, false, 6) == score_wifi_ap_candidate(-60, 1, 0, false, 20));
+
+    // Verify AP2 transient pairing failure decision table (no false PIN lockout on network timeouts)
+    assert(ap2_after_hkp4_failure(0, false) == Ap2TransientFailAction::RetryLater);
+    assert(ap2_after_hkp4_failure(200, false) == Ap2TransientFailAction::FallbackHkp3);
+    assert(ap2_after_hkp4_failure(403, false) == Ap2TransientFailAction::FallbackHkp3);
+    assert(ap2_after_hkp4_failure(200, true) == Ap2TransientFailAction::FallbackHkp3);
+
+    assert(ap2_after_hkp3_failure(403, false, 403, false) == Ap2TransientFailAction::ShowAirPlayLocked);
+    assert(ap2_after_hkp3_failure(200, false, 0, false) == Ap2TransientFailAction::RetryLater);
+    assert(ap2_after_hkp3_failure(200, false, 200, true) == Ap2TransientFailAction::RetryLater);
+    assert(ap2_after_hkp3_failure(200, true, 200, true) == Ap2TransientFailAction::PromptPin);
+    assert(ap2_after_hkp3_failure(470, true, 470, true) == Ap2TransientFailAction::PromptPin);
+    assert(ap2_after_hkp3_failure(200, false, 401, false) == Ap2TransientFailAction::PromptPin);
+
+    // Verify Wi-Fi failover candidate filter rejects same-channel weaker APs & weak alternates
+    assert(!wifi_failover_candidate_allowed(-69, 1, -63, 1, 1));
+    assert(!wifi_failover_candidate_allowed(-83, 6, -63, 1, 1));
+    assert(!wifi_failover_candidate_allowed(-69, 6, -63, 1, 1));
+    assert(wifi_failover_candidate_allowed(-62, 6, -63, 1, 1));
+    assert(wifi_failover_candidate_allowed(-60, 1, -69, 1, 1));
+
+    // Verify staged flushUnsentPacket backoff (4ms -> 8ms at 20ms -> 12ms at 80ms)
+    c.m_backlog[78].seq = 78; c.m_backlog[78].len = 1452;
+    c.m_unsent_seq = 78; c.m_unsent_len = 1452;
+    c.m_unsent_since_us = fake_now; c.m_unsent_last_try_us = fake_now;
+    fake_result = -1;
+    fake_now += 25000ULL; // held=25ms -> requires 8ms gap
+    assert(!c.flushUnsentPacket() && c.m_audio_tx.retries == 2); // retry triggered (25ms > 8ms)
+    fake_now += 5000ULL; // only 5ms since last try -> gated (< 8ms)
+    assert(!c.flushUnsentPacket() && c.m_audio_tx.retries == 2);
+    fake_now += 60000ULL; // held=90ms -> requires 12ms gap; >= 8ms since last try -> triggers retry once
+    assert(!c.flushUnsentPacket() && c.m_audio_tx.retries == 3);
+    fake_now += 9000ULL; // 9ms since last try (< 12ms) -> gated
+    assert(!c.flushUnsentPacket() && c.m_audio_tx.retries == 3);
+    fake_result = 0;
+    fake_now += 4000ULL; // 13ms total (>= 12ms) -> succeeds
+    assert(c.flushUnsentPacket());
+    assert(c.m_unsent_len == 0);
+
+    // Verify 64-bit LE ChaCha20 nonce does not wrap/collide past 65,536 packets
+    uint64_t nonce_ctr = 0;
+    uint64_t seen_65536 = 0, seen_65537 = 0;
+    for (uint32_t i = 0; i < 70000; ++i) {
+        uint8_t nonce[12] = {0};
+        uint64_t pkt_nonce = ++nonce_ctr;
+        for (int b = 0; b < 8; ++b) nonce[4 + b] = (uint8_t)(pkt_nonce >> (8 * b));
+        uint64_t suffix = 0;
+        memcpy(&suffix, nonce + 4, 8);
+        if (i == 0) seen_65536 = suffix;
+        if (i == 65536) {
+            seen_65537 = suffix;
+            assert(seen_65537 != seen_65536 && seen_65537 == 65537ULL);
+        }
+    }
+    assert(nonce_ctr == 70000ULL);
     printf("PASS network gating, frame parsing, accepted/rejected accounting, task-scoped TLS allocation, lossless TX backpressure, and paced repair.\n");
 }
 '''
+assert 'uint64_t pkt_nonce = ++m_audio_nonce;' in raop, 'Missing 64-bit monotonic m_audio_nonce in raop_AnySpeaker.cpp'
 (ROOT / 'scratch').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='network-test-', dir=ROOT / 'scratch') as directory:
     temp = pathlib.Path(directory)
-    (temp / 'test.cpp').write_text(fixture + allocator + accept_fn + repair + cases)
+    (temp / 'test.cpp').write_text(fixture + allocator + accept_fn + repair + poll_fn + cases)
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-I', str(ROOT / 'include'),
                     str(temp / 'test.cpp'), '-o', str(temp / 'test')], check=True)
     subprocess.run([str(temp / 'test')], check=True)

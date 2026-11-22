@@ -3,6 +3,7 @@
 #include "app_state.h"
 #include "artwork_fetcher.h"
 #include "audio_buffer_config.h"
+#include "radio_streamer.h"
 #include "bsp/lcd_bsp.h"
 #include "bsp/lcd_config.h"
 #include "bsp/cst816.h"
@@ -570,18 +571,8 @@ static void whitecap_lv_timer_cb(lv_timer_t *timer) {
     uint8_t peak;
     int8_t wl[128];
     int8_t wr[128];
-    int wc_preset;
-
-    if (xSemaphoreTake(g_app.mutex, 0) == pdTRUE) {
-        memcpy(vu, g_app.vu_bars, 12);
-        peak = g_app.vu_peak;
-        memcpy(wl, g_app.wave_l, 128);
-        memcpy(wr, g_app.wave_r, 128);
-        wc_preset = g_app.whitecap_preset & 3;
-        xSemaphoreGive(g_app.mutex);
-    } else {
-        return;
-    }
+    int wc_preset = g_app.whitecap_preset & 3;
+    radio_get_vu_snapshot(vu, &peak, wl, wr);
 
     step_whitecap_simulation(wl, wr, vu, peak, wc_preset);
 

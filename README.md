@@ -22,7 +22,7 @@
 
 **AirPlayKnob** turns the **[Waveshare ESP32-S3-Knob-Touch-LCD-1.8](https://www.waveshare.com/wiki/ESP32-S3-Knob-Touch-LCD-1.8)** (dual-core 240 MHz ESP32-S3, 8 MB Octal PSRAM, 360×360 round QSPI display, capacitive touch, mechanical rotary encoder ring, DRV2605 haptic motor, and PCM5100A 3.5mm stereo DAC) into a standalone **SomaFM Internet Radio to AirPlay streamer**.
 
-No phone, companion app, or external server is required: the knob connects directly to SomaFM (or a custom MP3 radio stream), decodes stereo audio on the ESP32-S3, fetches live album art, monitors LiPo battery & USB charge state, renders a **60 FPS** circular UI and 3D wireframe audio visualizer, and streams **AirPlay 1 / 2** audio (plus native Sonos radio control and an onboard **3.5mm stereo jack**). Sustained playback has been verified on Apple HomePod (`AudioAccessory5,1` over AirPlay 2), Sonos (`Five` native & AirPlay), and the local 3.5mm DAC; see the [network audit](docs/NETWORK_AUDIT_2026-11.md) and [regression audit](docs/AIRPLAY_REGRESSION_2026-11.md) for engineering diagnostics and receiver notes.
+No phone, companion app, or external server is required: the knob connects directly to SomaFM (or a custom MP3 radio stream), decodes stereo audio on the ESP32-S3, fetches live album art, monitors LiPo battery & USB charge state, renders a **60 FPS** circular UI and 3D wireframe audio visualizer, and streams **AirPlay 1 / 2** audio (plus native Sonos radio control and an onboard **3.5mm stereo jack**). Sustained playback has been verified on Apple HomePod (`AudioAccessory5,1` over AirPlay 2), Apple HomeView (`HomeAccessory17,1` over AirPlay 2), Sonos (`Five` native & AirPlay), and the local 3.5mm DAC; see the [network audit](docs/NETWORK_AUDIT_2026-11.md) and [regression audit](docs/AIRPLAY_REGRESSION_2026-11.md) for engineering diagnostics and receiver notes.
 
 ---
 
@@ -78,7 +78,7 @@ No phone, companion app, or external server is required: the knob connects direc
 - **🔊 AirPlay 1 (RAOP) & AirPlay 2 Streaming Engine**:
   - **AirPlay 2 (`HomePod` / `HomePod mini` / `Apple TV` on OS 17–27+)**: Full HomeKit Transient Pair-Setup (`POST /pair-setup` TLV8 `M1..M4`, 3072-bit SRP-6a with SHA-512, HKDF-SHA-512 session keys), framed `ChaCha20-Poly1305` encrypted RTSP control & event channels, two-phase binary plist (`bplist00`) `SETUP`, and `ChaCha20-Poly1305` encrypted RTP audio frames.
   - **AirPlay 1 / RAOP (`Sonos`, `AirPort Express`, `ShairPort`, legacy receivers)**: Supports both `/auth-setup` Curve25519 ECDH (required by Sonos) and RSA-OAEP `AES-128-CBC` SDP `ANNOUNCE`.
-  - **Buffering & Async Control**: **512 KiB PSRAM PCM ringbuffer** (~2.97 seconds of 44.1 kHz 16-bit stereo audio), **256 KiB MP3 buffer**, raw lwIP ICY TCP client (16-MSS window, immediate ACK, SACK-reneging guard, and DNS cache), automatic multi-AP BSSID stall failover with verified-healthy AP memory, 802.11n HT20 A-MPDU TX aggregation (`DSCP CS5` / `AC_VI`, 64-slot PSRAM `cache_tx_buf` staging), monotonic NTP wall-clock `PT=0xD4` RTP sync reference, lossless local-backpressure RTP hold (`flushUnsentPacket`), 512-packet UDP retransmission backlog with fast 4 ms NACK repair, PSRAM-stacked Core 0 NTP timing responder task, and asynchronous RTSP control with sequence-matched synchronous responses. Startup/rebuffering uses 1–1.5 seconds; artwork waits for >=2.0 seconds of PCM plus 32 KiB compressed reserve and yields below 1 second.
+  - **AirPlay 1 & 2 Buffering, Pairing & Diagnostics**: **512 KiB PSRAM PCM ringbuffer** (~2.97 seconds of 44.1 kHz 16-bit stereo audio), **256 KiB MP3 buffer**, raw lwIP ICY TCP client (16-MSS window, immediate ACK, SACK-reneging guard, and DNS cache), `20 dBm` TX power default with same-channel weak-AP failover guards and `pref_bssid` NVS memory, 802.11n HT20 A-MPDU TX aggregation (`DSCP CS5` / `AC_VI`, `64`-slot PSRAM `cache_tx_buf` staging), monotonic NTP wall-clock `PT=0xD4` RTP sync reference, 64-bit monotonic ChaCha20 audio nonce, transient AP2 `HKP=4` timeout recovery (preventing false PIN lockouts), lossless local-backpressure RTP hold (`flushUnsentPacket` with `4->8->12 ms` backoff), 512-packet UDP retransmission backlog with `slot.seq` `0x80 0xD6` repair headers, PSRAM-stacked Core 0 NTP timing responder task, and a 320-line PSRAM diagnostic log ring (`/api/logs`). Startup/rebuffering uses 1–1.5 seconds (post-underrun cushion up to 2.2s); artwork waits for >=2.0 seconds of PCM plus 32 KiB compressed reserve and yields below 1 second.
   - **Alphabetical Full-LAN Speaker Discovery**: Two-pass PSRAM mDNS discovery (`_airplay._tcp` + `_raop._tcp`) captures large multi-room speaker fleets and sorts AirPlay receivers case-insensitively (`A` -> `Z`, keeping `Local 3.5mm Jack` last).
 - **Artwork and Network Diagnostics**:
   - Live album covers and station fallbacks work during native Sonos playback, with bounded background requests and large artwork HTTPS buffers in PSRAM.
@@ -202,6 +202,8 @@ pio run -t upload --upload-port airplayknob.local
 - **`GET /api/artwork.jpg`** — Returns the active decoded track/station cover JPEG (`404` when using procedural fallback).
 - **`GET /api/screenshot.bmp`** — Streams a live `360×360` 24-bit BMP capture of the display framebuffer.
 - **`POST /api/ota`** — Multipart `.bin` firmware upload for browser-based OTA updates.
+- **`POST /api/ota_raw`** — Raw binary `.bin` streaming OTA upload (supports `X-Firmware-MD5` verification header).
+- **`GET /api/logs?since=<seq>`** — Incremental plain-text download from the 320-line PSRAM circular log buffer (returns `X-Log-Seq`).
 
 ### USB Serial Debug Commands (`115200 baud`)
 Send newline-terminated commands over USB-Serial/JTAG:
@@ -240,6 +242,7 @@ AirPlayKnob/
 │   ├── audio_buffer_config.h      # Unified 512 KiB PCM / 256 KiB MP3 ring & gating thresholds
 │   ├── battery_monitor.h          # Calibrated LiPo SoC curve, hysteresis, and USB/wall charge estimator
 │   ├── knob_ui.h                  # Circular LVGL UI & 60 FPS WhiteCap 3D visualizer interface
+│   ├── log_ring.h                 # PSRAM 320-line circular diagnostic logger interface (`AK_LOG`)
 │   ├── lv_conf.h                  # LVGL 8.4 configuration optimized for ESP32-S3 DMA + PSRAM
 │   ├── minimp3.h                  # Single-header MP3 decoder
 │   ├── network_diagnostics.h      # Lock-free Wi-Fi driver TX submission/rejection & UDP stats
@@ -252,6 +255,7 @@ AirPlayKnob/
 │   └── ui_fonts.h                 # Custom 4-bpp Space Grotesk LVGL font declarations
 ├── src/
 │   ├── main.cpp                   # Boot sequence, Wi-Fi TX init, BSSID scoring, mDNS discovery, OTA, CLI
+│   ├── log_ring.cpp               # Spinlock-protected PSRAM 320x192B diagnostic log ring buffer
 │   ├── network_diagnostics.cpp    # Linker-wrapped esp_wifi_internal_tx telemetry counters
 │   ├── audio/
 │   │   ├── artwork_fetcher.cpp    # iTunes Search API + PSRAM TLS + JPEG decode + bilinear 360x360 upscale

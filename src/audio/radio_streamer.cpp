@@ -6,6 +6,7 @@
 #include "audio_buffer_config.h"
 #include "artwork_fetcher.h"
 #include "app_state.h"
+#include "log_ring.h"
 #include "raop_AnySpeaker.h"
 #include "sonos_radio.h"
 #include "bsp/local_dac.h"
@@ -35,6 +36,11 @@ static volatile uint32_t s_ring_write = 0;
 static volatile uint32_t s_ring_read = 0;
 static volatile uint32_t s_ring_seq = 0;
 static portMUX_TYPE s_ring_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_vu_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_vu_bars[12] = {0};
+static uint8_t s_vu_peak = 0;
+static int8_t s_wave_l[128] = {0};
+static int8_t s_wave_r[128] = {0};
 
 static uint32_t ring_available_frames() {
     portENTER_CRITICAL(&s_ring_mux);
@@ -114,7 +120,7 @@ static bool ring_pop_352(int16_t *out_stereo_352) {
     return true;
 }
 
-static void update_vu_meters(const int16_t *stereo_352) {
+static void update_vu_meters(const int16_t *stereo_352, bool compute_wave) {
     uint8_t bars[12] = {0};
     int32_t max_abs = 0;
     int samples_per_bar = RAOP_CHUNK_FRAMES / 12;
@@ -138,32 +144,53 @@ static void update_vu_meters(const int16_t *stereo_352) {
     if (peak_pct > 100) peak_pct = 100;
 
     int8_t wl[128], wr[128];
-    for (int i = 0; i < 128; i++) {
-        int idx = (i * RAOP_CHUNK_FRAMES) / 128;
-        int32_t sl = stereo_352[idx * 2] / 220;
-        int32_t sr = stereo_352[idx * 2 + 1] / 220;
-        if (sl < -127) sl = -127;
-        if (sl > 127)  sl = 127;
-        if (sr < -127) sr = -127;
-        if (sr > 127)  sr = 127;
-        wl[i] = (int8_t)sl;
-        wr[i] = (int8_t)sr;
+    if (compute_wave) {
+        for (int i = 0; i < 128; i++) {
+            int idx = (i * RAOP_CHUNK_FRAMES) / 128;
+            int32_t sl = stereo_352[idx * 2] / 220;
+            int32_t sr = stereo_352[idx * 2 + 1] / 220;
+            if (sl < -127) sl = -127;
+            if (sl > 127)  sl = 127;
+            if (sr < -127) sr = -127;
+            if (sr > 127)  sr = 127;
+            wl[i] = (int8_t)sl;
+            wr[i] = (int8_t)sr;
+        }
     }
 
-    if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-        for (int b = 0; b < 12; b++) {
-            // Smooth decay
-            if (bars[b] >= g_app.vu_bars[b]) {
-                g_app.vu_bars[b] = bars[b];
-            } else {
-                g_app.vu_bars[b] = (uint8_t)((g_app.vu_bars[b] * 3 + bars[b]) / 4);
-            }
+    portENTER_CRITICAL(&s_vu_mux);
+    for (int b = 0; b < 12; b++) {
+        // Smooth decay
+        if (bars[b] >= s_vu_bars[b]) {
+            s_vu_bars[b] = bars[b];
+        } else {
+            s_vu_bars[b] = (uint8_t)((s_vu_bars[b] * 3 + bars[b]) / 4);
         }
-        g_app.vu_peak = (uint8_t)peak_pct;
-        memcpy(g_app.wave_l, wl, 128);
-        memcpy(g_app.wave_r, wr, 128);
-        xSemaphoreGive(g_app.mutex);
     }
+    s_vu_peak = (uint8_t)peak_pct;
+    if (compute_wave) {
+        memcpy(s_wave_l, wl, 128);
+        memcpy(s_wave_r, wr, 128);
+    }
+    portEXIT_CRITICAL(&s_vu_mux);
+}
+
+static void clear_vu_meters(void) {
+    portENTER_CRITICAL(&s_vu_mux);
+    memset(s_vu_bars, 0, sizeof(s_vu_bars));
+    s_vu_peak = 0;
+    memset(s_wave_l, 0, sizeof(s_wave_l));
+    memset(s_wave_r, 0, sizeof(s_wave_r));
+    portEXIT_CRITICAL(&s_vu_mux);
+}
+
+void radio_get_vu_snapshot(uint8_t vu_out[12], uint8_t *peak_out, int8_t wl_out[128], int8_t wr_out[128]) {
+    portENTER_CRITICAL(&s_vu_mux);
+    if (vu_out) memcpy(vu_out, s_vu_bars, 12);
+    if (peak_out) *peak_out = s_vu_peak;
+    if (wl_out) memcpy(wl_out, s_wave_l, 128);
+    if (wr_out) memcpy(wr_out, s_wave_r, 128);
+    portEXIT_CRITICAL(&s_vu_mux);
 }
 
 static void parse_icy_metadata(const char *meta_buf, int meta_len) {
@@ -182,16 +209,25 @@ static void parse_icy_metadata(const char *meta_buf, int meta_len) {
         memcpy(g_app.track_title, p, len);
         g_app.track_title[len] = '\0';
         xSemaphoreGive(g_app.mutex);
-        Serial.printf("[ICY] Now Playing: %s\n", g_app.track_title);
+        AK_LOG("[ICY] Now Playing: %s\n", g_app.track_title);
     }
 }
 
 static bool radio_should_abort_stream_open(void) {
     bool abort_now = false;
     if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+        bool pin_halted = false;
+        if (!g_app.pin_manual_request && g_app.pin_halted_ip[0] != '\0' &&
+            g_app.current_speaker >= 0 && g_app.current_speaker < g_app.speaker_count) {
+            const AirPlaySpeaker &cs = g_app.speakers[g_app.current_speaker];
+            if (!cs.is_local_dac && cs.ip[0] != '\0' && strcmp(cs.ip, g_app.pin_halted_ip) == 0) {
+                pin_halted = true;
+            }
+        }
+        bool idle_no_audio = ((g_app.sonos_native || g_app.sonos_radio_selected) || pin_halted) &&
+                             !g_app.also_local_dac && !g_app.whitecap_active;
         if (!g_app.playing || !g_app.wifi_connected || g_app.stream_reconfig_needed || g_app.ota_in_progress ||
-            ((g_app.sonos_native || g_app.sonos_radio_selected) &&
-             !g_app.also_local_dac && !g_app.whitecap_active)) {
+            idle_no_audio) {
             abort_now = true;
         }
         xSemaphoreGive(g_app.mutex);
@@ -209,7 +245,7 @@ static bool radio_should_abort_stream_open(void) {
 struct IcyRawTcp {
     static constexpr uint32_t RING_SIZE   = 131072U; // 128 KiB power-of-two PSRAM SPSC ring
     static constexpr uint32_t RING_MASK   = RING_SIZE - 1U;
-    static constexpr uint32_t ICY_TCP_WND = 22976U;  // 16 * 1436 MSS (<= 65535 without WND_SCALE)
+    static constexpr uint32_t ICY_TCP_WND = 22976U;  // 16 * 1436 MSS (full HTTP burst cushion)
 
     uint8_t *ring = NULL;
     SemaphoreHandle_t rx_sem = NULL;
@@ -275,6 +311,7 @@ struct IcyRawTcp {
         if (ctx->pending_req_len > 0) {
             err_t we = tcp_write(tpcb, ctx->pending_req, (u16_t)ctx->pending_req_len, TCP_WRITE_FLAG_COPY);
             if (we == ERR_OK) {
+                tcp_output(tpcb);
                 ctx->pending_req_len = 0;
             } else {
                 write_ok = false;
@@ -347,8 +384,7 @@ struct IcyRawTcp {
             tpcb->rcv_wnd = target_wnd;
         }
         tcp_update_rcv_ann_wnd(tpcb);
-        tcp_clear_flags(tpcb, TF_ACK_DELAY);
-        tcp_ack_now(tpcb);
+        tcp_ack(tpcb);
 
         if (ctx->rx_sem) xSemaphoreGive(ctx->rx_sem);
         return ERR_OK;
@@ -983,7 +1019,15 @@ static void http_decoder_task(void *arg) {
         bool boot_mdns_busy = false;
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
             want_play = g_app.playing && !g_app.ota_in_progress;
-            native_without_monitor = (g_app.sonos_native || g_app.sonos_radio_selected) &&
+            bool pin_halted = false;
+            if (!g_app.pin_manual_request && g_app.pin_halted_ip[0] != '\0' &&
+                g_app.current_speaker >= 0 && g_app.current_speaker < g_app.speaker_count) {
+                const AirPlaySpeaker &cs = g_app.speakers[g_app.current_speaker];
+                if (!cs.is_local_dac && cs.ip[0] != '\0' && strcmp(cs.ip, g_app.pin_halted_ip) == 0) {
+                    pin_halted = true;
+                }
+            }
+            native_without_monitor = ((g_app.sonos_native || g_app.sonos_radio_selected) || pin_halted) &&
                                      !g_app.also_local_dac && !g_app.whitecap_active;
             wifi_ok = g_app.wifi_connected;
             uint32_t since_wifi = (g_app.wifi_connected_since_ms > 0) ? (millis() - g_app.wifi_connected_since_ms) : 0;
@@ -1010,6 +1054,7 @@ static void http_decoder_task(void *arg) {
 
         if (native_without_monitor) {
             ring_clear();
+            clear_vu_meters();
             active_preset = -1;
             if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 g_app.mp3_buf_bytes = 0;
@@ -1025,6 +1070,7 @@ static void http_decoder_task(void *arg) {
 
         if (!want_play || !wifi_ok || target_url[0] == '\0') {
             ring_clear();
+            clear_vu_meters();
             active_preset = -1;
             ap_stall_strikes = 0;
             if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
@@ -1065,8 +1111,20 @@ static void http_decoder_task(void *arg) {
             memcpy(ice_pos, somafm_mirrors[mirror_idx % 4], 15);
         }
 
+        char mirror_host[24] = {0};
+        const char *hp = strstr(effective_url, "://");
+        hp = hp ? (hp + 3) : effective_url;
+        size_t mlen = 0;
+        while (hp[mlen] && hp[mlen] != '/' && hp[mlen] != ':' && mlen < sizeof(mirror_host) - 1) {
+            mirror_host[mlen] = hp[mlen];
+            mlen++;
+        }
+        mirror_host[mlen] = '\0';
+
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             g_app.mp3_buf_bytes = 0;
+            strncpy(g_app.radio_mirror, mirror_host, sizeof(g_app.radio_mirror) - 1);
+            g_app.radio_mirror[sizeof(g_app.radio_mirror) - 1] = '\0';
             uint32_t af = ring_available_frames();
             g_app.pcm_buf_ms = (uint32_t)(((uint64_t)af * 1000ULL) / 44100ULL);
             g_app.pcm_buf_kb = (af * 4U) / 1024U;
@@ -1079,8 +1137,8 @@ static void http_decoder_task(void *arg) {
         }
 
         uint32_t t_open_ms = millis();
-        Serial.printf("[RADIO] Opening stream: %s (keep_ring=%d buf_ms=%lu)\n",
-                      effective_url, (int)!station_changed, (unsigned long)radio_get_buffered_ms());
+        AK_LOG("[RADIO] Opening stream: %s (keep_ring=%d buf_ms=%lu)\n",
+               effective_url, (int)!station_changed, (unsigned long)radio_get_buffered_ms());
 
         IcyStreamHandle stream_conn;
         int metaint = 0;
@@ -1090,27 +1148,30 @@ static void http_decoder_task(void *arg) {
         uint32_t open_dur_ms = millis() - t_open_ms;
         if (code != HTTP_CODE_OK) {
             if (code != -2) {
-                Serial.printf("[RADIO] HTTP GET failed (%d) on %s after %lums\n",
-                              code, effective_url, (unsigned long)open_dur_ms);
+                AK_LOG("[RADIO] HTTP GET failed (%d) on %s after %lums\n",
+                       code, effective_url, (unsigned long)open_dur_ms);
                 mirror_idx++;
-                if (WiFi.status() == WL_CONNECTED) {
+                bool airplay_lan_healthy = false;
+                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    airplay_lan_healthy = g_app.raop_connected && (g_app.raop_tx_rejected == 0);
+                    g_app.radio_reconnect_count++;
+                    if (ring_available_frames() < RAOP_CHUNK_FRAMES) {
+                        g_app.status = STREAM_ERROR;
+                        snprintf(g_app.status_text, sizeof(g_app.status_text), "Retrying %s...", station_name);
+                    }
+                    xSemaphoreGive(g_app.mutex);
+                }
+                if (WiFi.status() == WL_CONNECTED && !airplay_lan_healthy) {
                     uint32_t now_fail = millis();
                     if (last_ap_stall_ms != 0 && (now_fail - last_ap_stall_ms) > 90000U) {
                         ap_stall_strikes = 0;
                     }
                     ap_stall_strikes++;
                     last_ap_stall_ms = now_fail;
-                    if (ap_stall_strikes >= 2) {
+                    if (ap_stall_strikes >= 4) {
                         ap_stall_strikes = 0;
                         app_report_wifi_stream_stall();
                     }
-                }
-                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                    if (ring_available_frames() < RAOP_CHUNK_FRAMES) {
-                        g_app.status = STREAM_ERROR;
-                        snprintf(g_app.status_text, sizeof(g_app.status_text), "Retrying %s...", station_name);
-                    }
-                    xSemaphoreGive(g_app.mutex);
                 }
                 vTaskDelay(pdMS_TO_TICKS(150));
             } else {
@@ -1120,8 +1181,8 @@ static void http_decoder_task(void *arg) {
             continue;
         }
 
-        Serial.printf("[RADIO] Stream connected in %lums! metaint=%d br=%d name=%s\n",
-                      (unsigned long)open_dur_ms, metaint, br, icy_name);
+        AK_LOG("[RADIO] Stream connected in %lums! metaint=%d br=%d name=%s\n",
+               (unsigned long)open_dur_ms, metaint, br, icy_name);
 
         if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             g_app.bitrate_kbps = (br > 0) ? br : 128;
@@ -1163,16 +1224,14 @@ static void http_decoder_task(void *arg) {
             }
             if (now_ms - last_diag_ms >= 1000) {
                 int rx_ring = stream_conn.queued_bytes();
-                if (!g_screenshot_dump_active) {
-                    Serial.printf("[HTTP-1S] loops=%lu rxB=%lu decF=%lu rxRing=%d mp3Rem=%d bufMs=%lu raop=%d\n",
-                                  (unsigned long)diag_loops,
-                                  (unsigned long)diag_rx_bytes,
-                                  (unsigned long)diag_dec_frames,
-                                  rx_ring,
-                                  (mp3_fill - mp3_off),
-                                  (unsigned long)radio_get_buffered_ms(),
-                                  (int)g_app.raop_connected);
-                }
+                AK_LOG("[HTTP-1S] loops=%lu rxB=%lu decF=%lu rxRing=%d mp3Rem=%d bufMs=%lu raop=%d\n",
+                       (unsigned long)diag_loops,
+                       (unsigned long)diag_rx_bytes,
+                       (unsigned long)diag_dec_frames,
+                       rx_ring,
+                       (mp3_fill - mp3_off),
+                       (unsigned long)radio_get_buffered_ms(),
+                       (int)g_app.raop_connected);
                 diag_loops = 0;
                 diag_rx_bytes = 0;
                 diag_dec_frames = 0;
@@ -1182,9 +1241,18 @@ static void http_decoder_task(void *arg) {
                 last_state_check_ms = now_ms;
                 bool keep_going = true;
                 if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                    bool pin_halted = false;
+                    if (!g_app.pin_manual_request && g_app.pin_halted_ip[0] != '\0' &&
+                        g_app.current_speaker >= 0 && g_app.current_speaker < g_app.speaker_count) {
+                        const AirPlaySpeaker &cs = g_app.speakers[g_app.current_speaker];
+                        if (!cs.is_local_dac && cs.ip[0] != '\0' && strcmp(cs.ip, g_app.pin_halted_ip) == 0) {
+                            pin_halted = true;
+                        }
+                    }
+                    bool idle_no_audio = ((g_app.sonos_native || g_app.sonos_radio_selected) || pin_halted) &&
+                                         !g_app.also_local_dac && !g_app.whitecap_active;
                     if (!g_app.playing || !g_app.wifi_connected || g_app.stream_reconfig_needed || g_app.ota_in_progress ||
-                        ((g_app.sonos_native || g_app.sonos_radio_selected) &&
-                         !g_app.also_local_dac && !g_app.whitecap_active)) {
+                        idle_no_audio) {
                         keep_going = false;
                     }
                     g_app.mp3_buf_bytes = (uint32_t)(mp3_fill - mp3_off);
@@ -1291,46 +1359,56 @@ static void http_decoder_task(void *arg) {
             }
 
             if (stream_eof) {
-                Serial.printf("[RADIO] Stream closed by peer (mp3_rem=%d, buf_ms=%lu), reconnecting...\n",
-                              (mp3_fill - mp3_off), (unsigned long)radio_get_buffered_ms());
+                AK_LOG("[RADIO] Stream closed by peer (mp3_rem=%d, buf_ms=%lu), reconnecting...\n",
+                       (mp3_fill - mp3_off), (unsigned long)radio_get_buffered_ms());
+                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    g_app.radio_reconnect_count++;
+                    xSemaphoreGive(g_app.mutex);
+                }
                 mirror_idx++;
                 break;
             }
 
-            // Watchdog 1: Complete network stall (5.5s with zero bytes while reserve is low)
-            // Watchdog 2: Sustained TCP trickle starvation (< 50% of bitrate over 8s while buffers are low)
+            // Watchdog 1: Complete network stall (12s with zero bytes while reserve is low)
+            // Watchdog 2: Sustained TCP trickle starvation (< 25% of bitrate over 16s while buffers are low)
             bool degraded_trickle = false;
             uint32_t rate_elapsed_ms = millis() - rate_window_start_ms;
-            if (rate_elapsed_ms >= 8000U) {
-                uint32_t expected_8s = (uint32_t)((br > 0 ? br : 128) * 1000U); // bytes in 8s = kbps * 1000
-                if ((millis() - stream_start_ms >= 9000U) &&
-                    rate_window_rx_bytes < (expected_8s / 2U) &&
-                    (mp3_fill - mp3_off) < 16384 &&
-                    ring_available_frames() < AudioBuffer::frames_for_ms(1200)) {
+            if (rate_elapsed_ms >= 16000U) {
+                uint32_t expected_16s = (uint32_t)((br > 0 ? br : 128) * 2000U); // bytes in 16s = kbps * 2000
+                if ((millis() - stream_start_ms >= 17000U) &&
+                    rate_window_rx_bytes < (expected_16s / 4U) &&
+                    (mp3_fill - mp3_off) < 8192 &&
+                    ring_available_frames() < AudioBuffer::frames_for_ms(800)) {
                     degraded_trickle = true;
-                    Serial.printf("[RADIO] Degraded TCP throughput (%lu B in %lums, mp3_rem=%d, buf_ms=%lu), rotating mirror...\n",
-                                  (unsigned long)rate_window_rx_bytes, (unsigned long)rate_elapsed_ms,
-                                  (mp3_fill - mp3_off), (unsigned long)radio_get_buffered_ms());
+                    AK_LOG("[RADIO] Degraded TCP throughput (%lu B in %lums, mp3_rem=%d, buf_ms=%lu), rotating mirror...\n",
+                           (unsigned long)rate_window_rx_bytes, (unsigned long)rate_elapsed_ms,
+                           (mp3_fill - mp3_off), (unsigned long)radio_get_buffered_ms());
                 }
                 rate_window_start_ms = millis();
                 rate_window_rx_bytes = 0;
             }
 
             if (degraded_trickle ||
-                (total_read_this_turn == 0 && (mp3_fill - mp3_off) < 65536 && (millis() - last_data_ms > 5500))) {
+                (total_read_this_turn == 0 && (mp3_fill - mp3_off) < 32768 && (millis() - last_data_ms > 12000))) {
                 if (!degraded_trickle) {
-                    Serial.printf("[RADIO] Stream read timeout (5.5s, mp3_rem=%d, buf_ms=%lu), rotating mirror...\n",
-                                  (mp3_fill - mp3_off), (unsigned long)radio_get_buffered_ms());
+                    AK_LOG("[RADIO] Stream read timeout (12s, mp3_rem=%d, buf_ms=%lu), rotating mirror...\n",
+                           (mp3_fill - mp3_off), (unsigned long)radio_get_buffered_ms());
                 }
-                if (WiFi.status() == WL_CONNECTED) {
+                bool airplay_lan_healthy = false;
+                if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    airplay_lan_healthy = g_app.raop_connected && (g_app.raop_tx_rejected == 0);
+                    g_app.radio_http_stall_count++;
+                    g_app.radio_reconnect_count++;
+                    xSemaphoreGive(g_app.mutex);
+                }
+                if (WiFi.status() == WL_CONNECTED && !airplay_lan_healthy) {
                     uint32_t now_stall = millis();
                     if (last_ap_stall_ms != 0 && (now_stall - last_ap_stall_ms) > 90000U) {
                         ap_stall_strikes = 0;
                     }
-                    uint8_t add_strikes = (open_dur_ms >= 2800U && radio_get_buffered_ms() < 1500U) ? 2 : 1;
-                    ap_stall_strikes = (uint8_t)(ap_stall_strikes + add_strikes);
+                    ap_stall_strikes++;
                     last_ap_stall_ms = now_stall;
-                    if (ap_stall_strikes >= 2) {
+                    if (ap_stall_strikes >= 4) {
                         ap_stall_strikes = 0;
                         app_report_wifi_stream_stall();
                     }
@@ -1430,6 +1508,8 @@ static void raop_sender_task(void *arg) {
     int16_t *chunk_pcm = (int16_t *)heap_caps_calloc(RAOP_CHUNK_FRAMES * 2, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint64_t next_send_us = esp_timer_get_time();
     bool prebuffering = true;
+    bool rebuffering_after_underrun = false;
+    uint32_t rebuf_start_ms = 0;
 
     bool have_snapshot = false;
     uint64_t last_snapshot_us = 0;
@@ -1448,11 +1528,36 @@ static void raop_sender_task(void *arg) {
     char cur_title[128] = {0};
     char cur_station[40] = {0};
     char cur_url[128] = {0};
+    bool prev_raop_connected = false;
+    uint32_t last_fail_rescan_ms = 0;
+    uint32_t health_window_start_ms = 0;
+    uint32_t health_last_tx_rejected = 0;
+    uint32_t health_last_audio_gaps = 0;
+    uint32_t health_last_nacks = 0;
+    uint8_t degraded_streak = 0;
+    int32_t snap_rssi = 0;
+
+    auto disconnect_raop = [&]() {
+        if (raop->isConnected()) {
+            raop->disconnect();
+        }
+        if (prev_raop_connected) {
+            prev_raop_connected = false;
+            if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                g_app.raop_disconnect_count++;
+                xSemaphoreGive(g_app.mutex);
+            }
+        }
+        health_window_start_ms = 0;
+        degraded_streak = 0;
+        rebuffering_after_underrun = false;
+    };
 
     for (;;) {
         bool vol_dirty = false;
         uint64_t snap_now_us = esp_timer_get_time();
         bool need_snapshot = !have_snapshot || prebuffering || !raop->isConnected() ||
+                             (raop->isConnected() != prev_raop_connected) ||
                              g_app.volume_dirty || g_app.stream_reconfig_needed ||
                              (snap_now_us - last_snapshot_us >= 20000ULL);
         if (need_snapshot) {
@@ -1463,6 +1568,7 @@ static void raop_sender_task(void *arg) {
                 pin_halted = false;
                 want_play = g_app.playing && !g_app.ota_in_progress;
                 wifi_ok = g_app.wifi_connected;
+                snap_rssi = g_app.wifi_rssi;
                 spk_idx = g_app.current_speaker;
                 vol = g_app.volume;
                 vol_dirty = g_app.volume_dirty;
@@ -1499,7 +1605,19 @@ static void raop_sender_task(void *arg) {
                 uint32_t af = ring_available_frames();
                 g_app.pcm_buf_ms = (uint32_t)(((uint64_t)af * 1000ULL) / 44100ULL);
                 g_app.pcm_buf_kb = (af * 4U) / 1024U;
-                g_app.raop_connected = raop->isConnected();
+                bool cur_raop_conn = raop->isConnected();
+                if (cur_raop_conn && !prev_raop_connected) {
+                    g_app.raop_connect_count++;
+                    prev_raop_connected = true;
+                    health_window_start_ms = millis();
+                    health_last_tx_rejected = raop->txStats().rejected;
+                    health_last_audio_gaps = raop->audioGapEvents();
+                    health_last_nacks = raop->nackRequests();
+                } else if (!cur_raop_conn && prev_raop_connected) {
+                    g_app.raop_disconnect_count++;
+                    prev_raop_connected = false;
+                }
+                g_app.raop_connected = cur_raop_conn;
                 g_app.raop_is_ap2 = raop->isAirPlay2();
                 g_app.sonos_native = sonos.isConnected();
                 // Stop the duplicate source download before the native handshake,
@@ -1520,6 +1638,19 @@ static void raop_sender_task(void *arg) {
                 g_app.raop_max_audio_gap_ms = raop->maxAudioGapMs();
                 g_app.raop_audio_gap_events = raop->audioGapEvents();
                 g_app.raop_max_control_write_ms = raop->maxControlWriteMs();
+                g_app.raop_feedback_ok = raop->feedbackOk();
+                g_app.raop_feedback_err = raop->feedbackErr();
+                g_app.raop_ntp_errors = raop->ntpErrors();
+                g_app.raop_sync_sent = raop->syncSent();
+                g_app.raop_resync_count = raop->resyncCount();
+                g_app.raop_head_lag_ms = raop->headLagMs();
+                g_app.raop_nack_requests = raop->nackRequests();
+                g_app.raop_nack_repeats = raop->nackRepeats();
+                g_app.raop_expired_repairs = raop->expiredRepairs();
+                strncpy(g_app.raop_last_disconnect_reason, raop->lastDisconnectReason(),
+                        sizeof(g_app.raop_last_disconnect_reason) - 1);
+                g_app.raop_last_disconnect_reason[sizeof(g_app.raop_last_disconnect_reason) - 1] = '\0';
+                radio_get_vu_snapshot(g_app.vu_bars, &g_app.vu_peak, NULL, NULL);
                 xSemaphoreGive(g_app.mutex);
             } else if (!have_snapshot) {
                 vTaskDelay(pdMS_TO_TICKS(1));
@@ -1527,13 +1658,52 @@ static void raop_sender_task(void *arg) {
             }
         }
 
+        if (!spk.is_local_dac && raop->isConnected()) {
+            uint32_t h_now_ms = millis();
+            uint32_t cur_rej = raop->txStats().rejected;
+            uint32_t cur_gaps = raop->audioGapEvents();
+            uint32_t cur_nacks = raop->nackRequests();
+            if (health_window_start_ms == 0 ||
+                cur_rej < health_last_tx_rejected ||
+                cur_gaps < health_last_audio_gaps ||
+                cur_nacks < health_last_nacks) {
+                health_window_start_ms = h_now_ms;
+                health_last_tx_rejected = cur_rej;
+                health_last_audio_gaps = cur_gaps;
+                health_last_nacks = cur_nacks;
+                degraded_streak = 0;
+            } else if ((uint32_t)(h_now_ms - health_window_start_ms) >= 15000U) {
+                uint32_t d_rej = cur_rej - health_last_tx_rejected;
+                uint32_t d_gaps = cur_gaps - health_last_audio_gaps;
+                uint32_t d_nacks = cur_nacks - health_last_nacks;
+                health_window_start_ms = h_now_ms;
+                health_last_tx_rejected = cur_rej;
+                health_last_audio_gaps = cur_gaps;
+                health_last_nacks = cur_nacks;
+                if (d_rej >= 15 || d_gaps >= 8 || (d_nacks >= 80 && snap_rssi < -64)) {
+                    if (++degraded_streak >= 2) {
+                        AK_LOG("[RAOP-HEALTH] AirPlay TX degradation over 30s (d_rej=%lu d_gaps=%lu d_nacks=%lu rssi=%ld); reporting Wi-Fi stall\n",
+                               (unsigned long)d_rej, (unsigned long)d_gaps, (unsigned long)d_nacks, (long)snap_rssi);
+                        app_report_wifi_stream_stall();
+                        degraded_streak = 0;
+                    } else {
+                        AK_LOG("[RAOP-HEALTH] Transient TX degradation window 1/2 (d_rej=%lu d_gaps=%lu d_nacks=%lu rssi=%ld)\n",
+                               (unsigned long)d_rej, (unsigned long)d_gaps, (unsigned long)d_nacks, (long)snap_rssi);
+                    }
+                } else {
+                    degraded_streak = 0;
+                }
+            }
+        } else {
+            degraded_streak = 0;
+        }
+
         if (!want_play || !wifi_ok) {
             if (!want_play) sonos.stop();
-            if (raop->isConnected()) {
-                raop->disconnect();
-            }
+            disconnect_raop();
             speaker_initialized = false;
             prebuffering = true;
+            rebuffering_after_underrun = false;
             vTaskDelay(pdMS_TO_TICKS(40));
             next_send_us = esp_timer_get_time();
             continue;
@@ -1552,7 +1722,7 @@ static void raop_sender_task(void *arg) {
         if (!use_sonos && sonos.isConnected()) sonos.stop();
 
         if (use_sonos) {
-            if (raop->isConnected()) raop->disconnect();
+            disconnect_raop();
             bool same_stream = sonos.isConnected() &&
                                strcmp(active_speaker_ip, spk.ip) == 0 && strcmp(native_url, cur_url) == 0;
             if (!same_stream) {
@@ -1569,6 +1739,7 @@ static void raop_sender_task(void *arg) {
                 }
                 strncpy(native_url, cur_url, sizeof(native_url) - 1);
                 prebuffering = true;
+                rebuffering_after_underrun = false;
                 next_send_us = esp_timer_get_time();
             }
             speaker_initialized = true;
@@ -1583,31 +1754,30 @@ static void raop_sender_task(void *arg) {
                     xSemaphoreGive(g_app.mutex);
                 }
                 prebuffering = true;
+                rebuffering_after_underrun = false;
                 next_send_us = esp_timer_get_time();
                 vTaskDelay(pdMS_TO_TICKS(40));
                 continue;
             }
         } else if (pin_halted && !force_pin_reconnect) {
-            if (raop->isConnected()) {
-                raop->disconnect();
-            }
+            disconnect_raop();
             speaker_initialized = true;
             active_is_local_dac = spk.is_local_dac;
             strncpy(active_speaker_ip, spk.ip, sizeof(active_speaker_ip) - 1);
             prebuffering = true;
+            rebuffering_after_underrun = false;
             vTaskDelay(pdMS_TO_TICKS(80));
             next_send_us = esp_timer_get_time();
             continue;
         } else if (force_pin_reconnect || speaker_changed || (!spk.is_local_dac && !raop->isConnected())) {
-            if (raop->isConnected()) {
-                raop->disconnect();
-            }
+            disconnect_raop();
             speaker_initialized = true;
             active_is_local_dac = spk.is_local_dac;
             strncpy(active_speaker_ip, spk.ip, sizeof(active_speaker_ip) - 1);
             last_sent_title[0] = '\0';
             last_sent_art_seq = 0;
             prebuffering = true;
+            rebuffering_after_underrun = false;
 
             if (!spk.is_local_dac) {
                 if (spk.ip[0] == '\0') {
@@ -1649,7 +1819,11 @@ static void raop_sender_task(void *arg) {
                         if (!now_halted) {
                             snprintf(g_app.status_text, sizeof(g_app.status_text), "AirPlay retry: %s", spk.name);
                             if (connect_failures >= 2) {
-                                g_app.speaker_scan_requested = true;
+                                uint32_t now_scan_ms = millis();
+                                if (last_fail_rescan_ms == 0 || (uint32_t)(now_scan_ms - last_fail_rescan_ms) >= 60000U) {
+                                    g_app.speaker_scan_requested = true;
+                                    last_fail_rescan_ms = now_scan_ms;
+                                }
                             }
                         }
                         xSemaphoreGive(g_app.mutex);
@@ -1659,6 +1833,7 @@ static void raop_sender_task(void *arg) {
                     continue;
                 }
                 connect_failures = 0;
+                health_window_start_ms = 0;
             }
             next_send_us = esp_timer_get_time();
         }
@@ -1691,26 +1866,44 @@ static void raop_sender_task(void *arg) {
         // Keep the longer network-jitter cushion in the compressed MP3 buffer.
         uint32_t avail = ring_available_frames();
         if (prebuffering) {
+            bool ready = false;
             uint32_t min_start_frames = AudioBuffer::playback_start_frames(mp3_bytes_buffered);
-            if (avail < min_start_frames) {
+            if (!rebuffering_after_underrun) {
+                ready = (avail >= min_start_frames);
+            } else {
+                uint32_t rebuf_elapsed_ms = millis() - rebuf_start_ms;
+                uint32_t cushion_frames = AudioBuffer::frames_for_ms(2200);
+                if (avail >= cushion_frames && (mp3_bytes_buffered >= 32768U || rebuf_elapsed_ms >= 4500U)) {
+                    ready = true;
+                } else if (rebuf_elapsed_ms >= 6000U && avail >= min_start_frames) {
+                    ready = true;
+                }
+            }
+            if (!ready) {
                 vTaskDelay(pdMS_TO_TICKS(4));
                 next_send_us = esp_timer_get_time();
                 continue;
             }
             prebuffering = false;
+            rebuffering_after_underrun = false;
             if (!spk.is_local_dac && raop->isConnected()) {
                 raop->resyncTimestamp();
             }
             next_send_us = esp_timer_get_time();
         } else if (avail < RAOP_CHUNK_FRAMES) {
             if (!radio_connecting) {
-                Serial.println("[RADIO] PCM ringbuffer underrun; re-buffering...");
+                AK_LOG("[RADIO] PCM ringbuffer underrun; re-buffering...\n");
                 if (xSemaphoreTake(g_app.mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
                     g_app.stream_underruns++;
                     xSemaphoreGive(g_app.mutex);
                 }
             }
             prebuffering = true;
+            rebuffering_after_underrun = true;
+            rebuf_start_ms = millis();
+            if (!spk.is_local_dac && raop->isConnected()) {
+                raop->noteAudioPause();
+            }
             vTaskDelay(pdMS_TO_TICKS(5));
             next_send_us = esp_timer_get_time();
             continue;
@@ -1731,7 +1924,7 @@ static void raop_sender_task(void *arg) {
                 continue;
             }
             if (ring_pop_352(chunk_pcm)) {
-                update_vu_meters(chunk_pcm);
+                update_vu_meters(chunk_pcm, want_visualizer);
                 raop->sendChunk(chunk_pcm);
                 (void)also_local;
             }
@@ -1744,7 +1937,7 @@ static void raop_sender_task(void *arg) {
                 continue;
             }
             if (ring_pop_352(chunk_pcm)) {
-                update_vu_meters(chunk_pcm);
+                update_vu_meters(chunk_pcm, want_visualizer);
                 if (spk.is_local_dac || also_local) local_dac_write_frames(chunk_pcm, RAOP_CHUNK_FRAMES, vol);
                 next_send_us += 7982ULL;
                 uint64_t after_us = esp_timer_get_time();

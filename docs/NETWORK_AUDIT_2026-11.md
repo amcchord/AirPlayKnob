@@ -253,3 +253,40 @@ Measured on the battery-equipped ESP32-S3 Knob streaming SomaFM (*Groove Salad*)
 | **Free Internal SRAM / Largest DMA block** | `~42 KB` min | **`91,648 B` / `81,908 B`** |
 
 Following telemetry verification, the user ran continuous multi-hour listening on the Workshop HomePod and confirmed clean, uninterrupted playback.
+
+---
+
+## 2026-11-21 resolution — v1.2.0 AirPlay 2 stability, pairing hardening & RF diagnostics
+
+On November 21, 2026, extended soak testing against both **HomeView** (`HomeAccessory17,1`) and **Workshop (HomePod)** (`AudioAccessory5,1`) under real-world 2.4 GHz congestion isolated several protocol, concurrency, and RF edge cases that caused spurious drops and slow HTTP recovery. All root causes were fixed and verified in **`v1.2.0`**:
+
+### 1. Root Causes Isolated & Fixed
+1. **AirPlay 2 `pollControlAndKeepalive()` Unsigned Underflow & Feedback Watchdog (`src/audio/raop_AnySpeaker.cpp`)**:
+   - `now_us` was sampled before `drainRtspResponses()` could advance `m_last_rtsp_rx_us` (`esp_timer_get_time()`), causing `(now_us - m_last_rtsp_rx_us)` to wrap `uint64_t` and immediately fire `"RTSP feedback timeout"`. Fixed by resampling `now_us` after `drainRtspResponses()`, guarding `now_us > m_last_rtsp_rx_us`, and widening the feedback timeout from `12s` to `20s`.
+2. **False 4-Digit PIN Lockouts on Transient AP2 `M3->M4` Timeouts (`src/audio/raop_AnySpeaker.cpp`, `include/network_diagnostics.h`)**:
+   - `doAp2PairTransient()` previously updated `*http_status_out` only when `m4_status > 0`, leaving stale `200` from `M1->M2` on an `M3->M4` timeout (`status=0`). `connect()` then misread the transport glitch as an auth rejection, retried `HKP=3` (which HomePod rejected with TLV error `2`), and triggered `promptAndPairWithPin()` -> permanent `pin_halted_ip` lockout.
+   - Now `*http_status_out = m4_status` is assigned unconditionally, and pure host-tested decision helpers (`ap2_after_hkp4_failure()`, `ap2_after_hkp3_failure()`) retry cleanly without triggering `HKP=3` or PIN fallback unless explicit HTTP/TLV auth rejection occurred.
+3. **Repair Header Sequence, Nonce Wrap, PSRAM Allocators & Pause Accounting (`src/audio/raop_AnySpeaker.cpp`, `src/audio/plist_bin.c`, `src/audio/radio_streamer.cpp`)**:
+   - Set `0x80 0xD6` repair headers to `slot.seq` (verified in `tests/test_network_policy.py`).
+   - Replaced the 16-bit `m_seq_num`-based ChaCha20 audio nonce suffix (which wrapped after 65,536 packets / ~8.7 min) with a 64-bit monotonic LE counter `m_audio_nonce`.
+   - Routed remaining PIN pairing buffers (`raop_alloc`) and `plist_bin.c` allocations to Octal PSRAM first, balanced `__wrap_esp_wifi_init()` to `dynamic_tx_buf_num=28` / `cache_tx_buf_num=64` (preserving `>34 KB` Internal SRAM floor under load), added `noteAudioPause()` on PCM underrun so rebuffer pauses do not pollute `raop_max_audio_gap_ms` / `[RAOP-HEALTH]`, raised `[RAOP-HEALTH]` to two consecutive 15s degraded windows (30s), added post-underrun cushion (`2,200 ms` PCM + `32 KB` MP3), and added staged `flushUnsentPacket()` backoff (`4 ms -> 8 ms -> 12 ms`) under sustained `ENOMEM`.
+4. **Core 1 WebServer Scheduling, Wireless OTA & Diagnostic Telemetry (`src/bsp/lcd_config.h`, `src/bsp/lcd_bsp.c`, `src/ui/web_portal.cpp`, `include/log_ring.h`, `src/log_ring.cpp`)**:
+   - Tuned LVGL task from `MAX_DELAY=1, MIN_DELAY=1, PRIO=5` (1000 Hz busy polling that starved Core 1 HTTP/OTA) to `MAX_DELAY=15, MIN_DELAY=2, PRIO=2`, plus lock-free `radio_get_vu_snapshot()` and PSRAM chunked `/api/status`.
+   - Added a 320-line × 192B PSRAM circular ring logger (`AK_LOG` / `GET /api/logs?since=<seq>`), streaming raw binary OTA (`POST /api/ota_raw` + `X-Firmware-MD5`), `ArduinoOTA.setTimeout(10000)`, and fixed `extract_json_str()` whitespace skipping after `:`.
+5. **TX Power (`20 dBm`) & Same-Channel Weak-AP Failover Guard (`src/main.cpp`, `include/network_diagnostics.h`)**:
+   - Raised default Wi-Fi max TX power from `18.0 dBm` (`72`) to `20.0 dBm` (`80`), added `wifi_failover_candidate_allowed()` to prevent roaming from the primary AP onto weaker APs on the same channel (e.g. Ch 1 `-63 dBm` -> weaker Ch 1 `-69 dBm`), and updated `score_wifi_ap_candidate()`.
+
+### 2. Desk 2.4 GHz RF Diagnostics & Reverted `MSS=640` Experiment
+The test unit sits on a desk inside its CNC aluminum housing (`-64 dBm` RSSI vs `-35 dBm` unshielded on the host on the same LAN SSID). Controlled RF sweeps (`scratch/rf_diag.py`) on the idle knob measured:
+- **TX Power Sweep (`1400 B` ICMP, primary Ch 1 AP)**: `34` (`8.5 dBm`) = `86.7%` loss; `52` (`13.0 dBm`) = `20.0%`; `68` (`17.0 dBm`) = `40.0%`; `72` (`18.0 dBm`) = `20.0–66.7%`; **`78` (`19.5 dBm`) and `80` (`20.0 dBm`) = `0.0%` loss**.
+- **Downlink Frame Size vs Real-World AirPlay Interference**: Alternating idle pings initially showed lower loss at `640 B` (`0.0%`, `48–54 ms`) than `1400 B` (`26.7–33.3%`, `547–624 ms`). We briefly tested clamping `IcyRawTcp` to `MSS=640` (`ICY_TCP_WND=15360`) + `npcb->tos=0xA0` (`AC_VI`) in an initial `v1.2.0` HomeView 10-min soak (`609.9s`), which confirmed `640 B` segments (`rxB` multiples of `640`) **but doubled AirPlay TX retries/rejects (`2,476` retries, `2,739` driver rejects, `402` NACKs, `6` resyncs, `31` underruns)** because doubling HTTP packets + ACKs inside `AC_VI` directly competed with 125.35 pkt/s AirPlay UDP. Reverted immediately to `16 × 1436 MSS = 22,976 B` with best-effort HTTP priority (`tos=0`), cutting driver rejects and NACKs by >2.5x–4x. Even idle 56-byte LAN pings at the desk vary from `7.5 ms` to `185 ms` (`65.3 ms` avg), reflecting 2.4 GHz ambient interference at this bench location.
+
+### 3. Verified Multi-Speaker Live Qualification (`v1.2.0`)
+| Run & Target | Build / Slot | Duration | Disconnects / Wi-Fi Roams | Driver Rejects / TX Retries | Max Gap / NACKs / Resyncs | Feedback (`ok/err`) / `min_free_heap` | Notes |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **HomeView** (`HomeAccessory17,1`, vol `8`) | `v1.2.0-rc1` (`app0`) | `619.1s` (`588.9s` span, `44` samples) | **`0` / `0`** | `1,303` / `1,269` (`0` socket rej) | `232 ms` / `107` / `1` | `293 / 0` / `43,016 B` | `9,805` pkts; `18` HTTP stalls / `24` underruns |
+| **Workshop HomePod** (`AudioAccessory5,1`, vol `8`) | `v1.2.0` (`app0`) | `305.8s` (`21` samples) | `1` / **`0`** | **`127`** / **`0`** (post-recovery) | **`16 ms`** / **`8`** / **`0`** | `28 / 0` / `34,640 B` | Recovered cleanly via `HKP=4` after 20s RF fade (`pin_halted_ip=""`); `8` HTTP stalls / `13` underruns |
+| **HomeView** (`HomeAccessory17,1`, vol `8`) | `v1.2.0` (`app0`) | `313.6s` (`26` samples) | **`0` / `0`** | `503` / `479` (`0` socket rej) | `211 ms` / `84` / `1` | `146 / 0` / `34,640 B` | After reverting `MSS=640`/`tos=0xA0`; `9` HTTP stalls / `10` underruns |
+| **Interactive Switch + WhiteCap** (`HomeView` <-> `Workshop`, vol `8`) | `v1.2.0` (`app0`) | `~162s` (`uptime 1,647s -> 1,809s`) | **`0` PIN lockouts / `0` reboots** | — | — | `min_free_heap 34,640 B` (`91,220 B` free) | Presets (`0->2->4->0`), vol (`6->10->8`), `HomeView <-> Workshop` (`10s` each), WhiteCap ON `30s` + OFF |
+
+**Known `v1.2.1` follow-up**: Under heavy 2.4 GHz congestion during initial connect, `RaopClient::connect()` uses a blocking `::connect()` SYN and falls into `else if (is_hard_ap2)` even if `doGetInfo()` timed out, spending `~22–31s` per failed retry instead of fast-failing in `3–5s`. Adding a non-blocking TCP connect timeout and early `!info_ok` abort is clean follow-up work for `v1.2.1`.

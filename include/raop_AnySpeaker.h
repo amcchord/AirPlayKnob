@@ -27,6 +27,16 @@ public:
     uint32_t maxAudioGapMs() const { return m_max_audio_gap_ms; }
     uint32_t audioGapEvents() const { return m_audio_gap_events; }
     uint32_t maxControlWriteMs() const { return m_max_control_write_ms; }
+    uint32_t feedbackOk() const { return m_feedback_ok; }
+    uint32_t feedbackErr() const { return m_feedback_err; }
+    uint32_t ntpErrors() const { return m_ntp_errors; }
+    uint32_t syncSent() const { return m_sync_sent; }
+    uint32_t resyncCount() const { return m_resync_count; }
+    int32_t headLagMs() const { return m_head_lag_ms; }
+    uint32_t nackRequests() const { return m_nack_requests; }
+    uint32_t nackRepeats() const { return m_nack_repeats; }
+    uint32_t expiredRepairs() const { return m_expired_repairs; }
+    const char *lastDisconnectReason() const { return m_last_disconnect_reason; }
 
     // Returns true when the NTP-locked RTP clock is ready to accept the next 352-frame chunk
     bool acceptFrames() const;
@@ -38,9 +48,12 @@ public:
     bool setMetadata(const char *title, const char *artist, const char *album);
     bool setArtwork(const uint8_t *jpeg_data, size_t jpeg_len);
     void resyncTimestamp();
+    void noteAudioPause() { m_last_pkt_us = 0; }
     void pollControlAndKeepalive(bool allow_repair = true);
 
 private:
+    void configureRtspSocket(int sock, bool streaming_mode);
+    void markDisconnected(const char *reason);
     bool reconnectRtspSocket();
     bool execRtsp(const char *cmd, const char *uri_override,
                   const char *content_type, const uint8_t *content, int content_len,
@@ -56,7 +69,8 @@ private:
     bool rtspFillPlain(int timeout_ms);
 
     bool doGetInfo(bool *supports_transient_out, bool *pin_required_out);
-    bool doAp2PairTransient(const char *pin_override = "3939", bool *auth_rejected_out = NULL);
+    bool doAp2PairTransient(const char *pin_override = "3939", bool *auth_rejected_out = NULL,
+                            int hkp_version = 4, int *http_status_out = NULL);
     bool doAp2StartPin(int *status_code_out = NULL);
     bool doAp2PairPinPersistent(const char *pin_code,
                                 const uint8_t *pre_salt = NULL, int pre_salt_len = 0,
@@ -145,9 +159,23 @@ private:
     uint64_t m_last_sync_us;
     uint64_t m_last_keepalive_us;
     uint64_t m_last_pkt_us;
+    uint64_t m_last_rtsp_rx_us;
+    uint64_t m_last_rtsp_poll_us;
+    uint64_t m_audio_nonce;
     uint32_t m_pkts_sent;
     uint32_t m_ntp_replies;
+    uint32_t m_ntp_errors;
     uint32_t m_retransmits;
+    uint32_t m_feedback_ok;
+    uint32_t m_feedback_err;
+    uint32_t m_sync_sent;
+    uint32_t m_resync_count;
+    int32_t m_head_lag_ms;
+    uint32_t m_nack_requests;
+    uint32_t m_nack_repeats;
+    uint32_t m_expired_repairs;
+    uint16_t m_retx_seq;
+    char m_last_disconnect_reason[48];
     UdpTxStats m_audio_tx, m_repair_tx;
     uint32_t m_pending_repairs = 0;
     uint16_t m_repair_cursor = 0;
